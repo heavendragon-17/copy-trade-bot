@@ -80,6 +80,9 @@ class PaperExchange:
             return Fill(0, 0, "NO_PRICE")
         if (side == "BUY" and px > limit_price) or (side == "SELL" and px < limit_price):
             return Fill(0, 0, "IOC_CANCELLED")
+        if reduce_only and qty > abs(self.pos.get(symbol, {}).get("qty", 0.0)) + 1e-9:
+            # Be as strict as an exchange may be: reject a reduce-only order bigger than the position.
+            return Fill(0, 0, "REJECTED_REDUCE_ONLY")
         filled = self._execute(symbol, side, qty, px, reduce_only)
         self._save()
         return Fill(filled, px, "FILLED" if filled else "REJECTED")

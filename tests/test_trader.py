@@ -245,6 +245,44 @@ async def test_stop_cancelled_outside_the_bot_is_placed_again(cfg, clock):
     assert any("cancelled outside the bot" in r for r in rig.reports)
 
 
+# -- signals arriving after QFEX already closed (part of) the position -------------
+async def test_close_after_stop_already_hit_on_exchange(cfg, clock):
+    rig = Rig(cfg, {"SOXL-USD": 61.0})
+    await rig.send(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"))
+    rig.price("SOXL-USD", 59.0)
+    await rig.ex.tick()  # QFEX triggers the stop; the bot has not polled yet
+    assert "SOXL-USD" not in rig.ex.pos and "SOXL-USD" in rig.trader.positions
+    await rig.send(clock.bot("⚪ THOÁT | ĐÓNG LONG SOXL @ 59.00\nLỗ -3%"))
+    assert "SOXL-USD" not in rig.trader.positions
+    assert any("already closed on QFEX" in r and "nothing left to close" in r for r in rig.reports)
+    assert not any("Could not close" in r for r in rig.reports)
+    assert not rig.ex.stops
+
+
+async def test_close_after_tp1_filled_closes_the_rest(cfg, clock):
+    rig = Rig(cfg, {"MSTR-USD": 90.0})
+    await rig.send(clock.msg("LONG MSTR \nentry now - 90\nSTL dưới 89\nTp quanh vùng 94"))
+    rig.price("MSTR-USD", 94.2)
+    await rig.ex.tick()  # TP1 fills half on QFEX; the bot has not polled yet
+    assert rig.ex.pos["MSTR-USD"]["qty"] == pytest.approx(166.67)
+    await rig.send(clock.msg("Mình fully out nha!", after=600))
+    assert "MSTR-USD" not in rig.ex.pos  # the remaining half was closed, not rejected as oversize
+    assert "MSTR-USD" not in rig.trader.positions and not rig.ex.stops
+    assert not any("Could not close" in r for r in rig.reports)
+
+
+async def test_partial_after_tp1_fill_does_not_over_close(cfg, clock):
+    rig = Rig(cfg, {"MSTR-USD": 90.0})
+    await rig.send(clock.msg("LONG MSTR \nentry now - 90\nSTL dưới 89\nTp quanh vùng 94"))
+    rig.price("MSTR-USD", 94.2)
+    await rig.ex.tick()  # TP1 already took 50% on QFEX
+    await rig.send(clock.msg("Ok e trunk tp 50% rồi stl be nha ae!", after=600))
+    pos = rig.trader.positions["MSTR-USD"]
+    assert pos.qty == pytest.approx(166.67)  # "tp 50%" is already done: nothing more closed
+    assert rig.ex.pos["MSTR-USD"]["qty"] == pytest.approx(166.67)
+    assert pos.sl_price == 90.0 and rig.ex.stops[pos.sl_id]["qty"] == pytest.approx(166.67)
+
+
 def test_live_mode_requires_subaccount(tmp_path):
     from copybot import config as config_mod
     (tmp_path / "c.yaml").write_text("mode: live\n", encoding="utf-8")
