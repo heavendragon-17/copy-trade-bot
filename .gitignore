@@ -1,0 +1,13 @@
+# secrets and local state
+.env
+config.yaml
+*.session
+*.session-journal
+data/
+logs/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
