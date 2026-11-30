@@ -241,9 +241,13 @@ class Trader:
     def _size_pct(self, a: OpenPosition) -> float:
         """Position value per trade, % of equity."""
         if a.source == "stock_bot":
-            pct = self.cfg.stock_bot.size_pct
-            if self.cfg.stock_bot.follow_signal_size and a.size_pct:
-                pct *= a.size_pct / self.cfg.stock_bot.full_size_pct  # "1/4 cỡ" signals get a quarter
+            sb = self.cfg.stock_bot
+            if a.tier in sb.strong_tiers:
+                pct = sb.strong_size_pct
+            else:
+                pct = sb.size_pct
+                if sb.follow_signal_size and a.size_pct:
+                    pct *= min(1.0, a.size_pct / sb.full_size_pct)  # "1/4 cỡ" signals get about a quarter
         else:
             pct = self.cfg.manual.size_pct * (self.cfg.manual.small_size_factor if a.small else 1.0)
         return min(pct, self.cfg.risk.max_size_pct_per_trade)

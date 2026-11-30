@@ -42,8 +42,10 @@ class StockBotCfg:
     # Accept the bot's format from the bot itself and from admins who forward it.
     senders: list[int] = field(default_factory=lambda: [STOCK_BOT_ID, TRUNK_ID, VINH_ID])
     tiers: list[str] = field(default_factory=lambda: ["manh", "cao", "yeu", "tham_do"])
-    size_pct: float = 150.0  # position value per full-size signal, % of account equity
-    follow_signal_size: bool = True  # scale by the signal's "Vào X% vốn" relative to full_size_pct
+    size_pct: float = 300.0  # position value per signal, % of account equity
+    strong_size_pct: float = 400.0  # for signals in strong_tiers
+    strong_tiers: list[str] = field(default_factory=lambda: ["manh", "cao"])  # MẠNH, CAO
+    follow_signal_size: bool = True  # scale other tiers down by "Vào X% vốn" / full_size_pct ("1/4 cỡ" -> ~1/4)
     full_size_pct: float = 2.5  # what the STOCK bot sizes a full-strength signal at ("1/4 cỡ" ≈ 0.5-0.9)
     stop_loss_pct: float | None = 3.0  # protective stop; bot signals have none
     entry_delay_seconds: int = 0  # Trunk suggests waiting 5-10 min off-hours
@@ -54,7 +56,7 @@ class StockBotCfg:
 class ManualCfg:
     enabled: bool = True
     senders: list[int] = field(default_factory=lambda: [TRUNK_ID])
-    size_pct: float = 150.0  # position value per call, % of account equity
+    size_pct: float = 300.0  # position value per call, % of account equity
     small_size_factor: float = 0.5  # when the caller says "vol nhỏ" / "nhẹ"
     merge_window_seconds: int = 180
     require_stop_loss: bool = True
@@ -70,9 +72,9 @@ class ManualCfg:
 class RiskCfg:
     leverage: float = 10  # exchange leverage setting: only decides the margin a position ties up
     max_open_positions: int = 5
-    max_size_pct_per_trade: float = 200.0  # position value, % of equity
-    max_total_size_pct: float = 400.0  # all open positions together, % of equity
-    max_loss_pct_per_trade: float | None = 5.0  # shrink a trade whose stop would lose more than this % of equity
+    max_size_pct_per_trade: float = 400.0  # position value, % of equity
+    max_total_size_pct: float = 1200.0  # all open positions together, % of equity
+    max_loss_pct_per_trade: float | None = 12.0  # shrink a trade whose stop would lose more than this % of equity
     max_price_deviation_pct: float = 3.0
     slippage_pct: float = 0.5
     move_sl_to_entry_after_tp1: bool = True

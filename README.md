@@ -15,8 +15,8 @@ The topic has two kinds of signals, and the bot handles both.
 
 | Message | Bot action |
 |---|---|
-| `🟢 MẠNH \| MỞ LONG SOXL @ 60.92` · `Vào 2.5% vốn` | Opens a long worth 150% of the account, with a 3% protective stop (`stop_loss_pct`). |
-| `🔴 YẾU \| MỞ SHORT NVDA @ 164.24` · `Vào 0.5% vốn (1/4 cỡ)` | A weak signal: opens a quarter-size short (30% of the account) when `follow_signal_size` is on. |
+| `🟢 MẠNH \| MỞ LONG SOXL @ 60.92` · `Vào 2.5% vốn` | A strong signal: opens a long worth 400% of the account, with a 3% protective stop (`stop_loss_pct`). |
+| `🔴 YẾU \| MỞ SHORT NVDA @ 164.24` · `Vào 0.5% vốn (1/4 cỡ)` | A weak signal: opens a short scaled down by its own size (60% of the account) when `follow_signal_size` is on. |
 | `🔴 YẾU 🐋 \| TĂNG SHORT NVDA @ 165.01` · `1.7% → 5.0% vốn` | Grows the position by the same ratio, up to `max_size_pct_per_trade`. |
 | `⚪ THOÁT \| ĐÓNG LONG SOXL @ 65.06` | Closes the position. |
 
@@ -48,19 +48,19 @@ Only these Telegram user IDs are trusted: STOCK bot `9298923970` and TrunK2510 `
 ### Position size
 
 Sizes are a **% of the subaccount's equity, as position value** (not margin). The default is
-150%: a $1,000 account opens a $1,500 position, so a 1% move is $15. Leverage (`risk.leverage`,
-default 10x, capped per market) only decides how much margin that position ties up: 150% at 10x
-uses 15% of the account as margin.
+300%: a $1,000 account opens a $3,000 position, so a 1% move is $30. Leverage (`risk.leverage`,
+default 10x, capped per market) only decides how much margin that position ties up: 400% at 10x
+uses 40% of the account as margin.
 
 | Signal | Size |
 |---|---|
-| Trunk's call | `manual.size_pct` (150%), halved when he says "vol nhỏ" / "nhẹ" |
-| STOCK bot, full size ("Vào 2.5% vốn") | `stock_bot.size_pct` (150%) |
-| STOCK bot, weak ("Vào 0.5% vốn (1/4 cỡ)") | scaled by its own size: 0.5 / 2.5 × 150% = 30% (`follow_signal_size: false` = always 150%) |
+| Trunk's call | `manual.size_pct` (300%), halved when he says "vol nhỏ" / "nhẹ" |
+| STOCK bot, strong tier (MẠNH, CAO) | `stock_bot.strong_size_pct` (400%) |
+| STOCK bot, other tiers (YẾU, THĂM DÒ, usually "1/4 cỡ") | `stock_bot.size_pct` (300%), scaled by its own size: "0.5%" = 0.5 / 2.5 × 300% = 60% (`follow_signal_size: false` = always 300%) |
 
 A trade is then shrunk if needed, never grown:
-- `max_size_pct_per_trade` (200%) per position, and `max_total_size_pct` (400%) for all open positions together.
-- `max_loss_pct_per_trade` (5%): if hitting the stop would lose more than 5% of the account, the size is cut until it wouldn't. At 150%, that only happens for stops wider than 3.3%.
+- `max_size_pct_per_trade` (400%) per position, and `max_total_size_pct` (1200%) for all open positions together. At 10x leverage, margin runs out at about 900% first.
+- `max_loss_pct_per_trade` (12%): if hitting the stop would lose more than 12% of the account, the size is cut until it wouldn't. A strong bot trade (400% with the 3% stop) loses exactly 12% if stopped out; a Trunk call at 300% is cut only if its stop is wider than 4%.
 - Available margin in the subaccount.
 
 ### Safety checks before every entry
@@ -121,7 +121,7 @@ Run the tests:
 
 1. Run in dry-run for several days and read the Saved Messages reports.
 2. Create a QFEX **subaccount** for the copy bot, transfer funds to it, and create an API key whose account access is **only that subaccount**. Put its UUID in `qfex.account_id`. Live mode refuses to start without it, so the copy bot can never trade on, or net against, another bot's account.
-3. Set `mode: live` in `config.yaml`. Consider starting smaller than 150% (e.g. `size_pct: 50`) for the first days.
+3. Set `mode: live` in `config.yaml`. Consider starting smaller (e.g. `size_pct: 100`, `strong_size_pct: 150`) for the first days.
 4. Don't trade by hand in that subaccount. The bot reconciles its positions against the account and would misread your trades. At startup it warns if the account holds positions it didn't open.
 
 ## Running on the EC2 host next to the MM bot

@@ -52,12 +52,12 @@ async def test_bot_signal_opens_sized_position_with_protective_stop(cfg, clock):
     rig = Rig(cfg, {"SOXL-USD": 61.0})
     await rig.send(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"))
     pos = rig.trader.positions["SOXL-USD"]
-    # full-size signal (2.5%) -> 150% of 10,000 equity = 15,000 / 61 = 245.901
-    assert pos.qty == pytest.approx(245.901)
-    assert pos.leverage == 10 and pos.margin == pytest.approx(1500, abs=1)
-    assert pos.sl_price == pytest.approx(59.17)  # 3% protective stop
+    # strong (MẠNH) signal -> 400% of 10,000 equity = 40,000 / 61 = 655.737
+    assert pos.qty == pytest.approx(655.737)
+    assert pos.leverage == 10 and pos.margin == pytest.approx(4000, abs=1)
+    assert pos.sl_price == pytest.approx(59.17)  # 3% protective stop: a 12% loss, right at the cap
     assert pos.sl_id in rig.ex.stops
-    assert rig.ex.pos["SOXL-USD"]["qty"] == pytest.approx(245.901)
+    assert rig.ex.pos["SOXL-USD"]["qty"] == pytest.approx(655.737)
 
     await rig.send(clock.bot("⚪ THOÁT | ĐÓNG LONG SOXL @ 65.06\nLãi +2.37%"))
     assert "SOXL-USD" not in rig.trader.positions
@@ -83,9 +83,9 @@ async def test_manual_call_tp_partial_and_breakeven(cfg, clock):
     rig = Rig(cfg, {"MSTR-USD": 90.0})
     await rig.send(clock.msg("LONG MSTR \nentry now - 90\nSTL dưới 89\nTp quanh vùng 94"))
     pos = rig.trader.positions["MSTR-USD"]
-    # 150% of 10,000 = 15,000 / 90 = 166.66 (lot 0.01)
-    assert pos.qty == pytest.approx(166.66) and pos.sl_price == 89
-    assert [(t.price, t.qty) for t in pos.tps] == [(94, pytest.approx(83.33))]
+    # 300% of 10,000 = 30,000 / 90 = 333.33 (lot 0.01)
+    assert pos.qty == pytest.approx(333.33) and pos.sl_price == 89
+    assert [(t.price, t.qty) for t in pos.tps] == [(94, pytest.approx(166.66))]
 
     rig.price("MSTR-USD", 92.5)
     await rig.send(clock.msg("quanh vùng này tới 92+ ae cân nhắc TP nhẹ hoặc STL BE nha ae !", after=1500))
@@ -94,8 +94,8 @@ async def test_manual_call_tp_partial_and_breakeven(cfg, clock):
 
     rig.price("MSTR-USD", 94.2)  # TP1 order triggers on the exchange
     await rig.poll()
-    assert pos.qty == pytest.approx(83.33)
-    assert rig.ex.stops[pos.sl_id]["qty"] == pytest.approx(83.33)  # stop resized to what's left
+    assert pos.qty == pytest.approx(166.67)
+    assert rig.ex.stops[pos.sl_id]["qty"] == pytest.approx(166.67)  # stop resized to what's left
 
     await rig.send(clock.msg("Mình fully out nha!", after=600))
     assert "MSTR-USD" not in rig.trader.positions and not rig.ex.stops
@@ -182,14 +182,23 @@ async def test_weak_signal_gets_quarter_size(cfg, clock):
     rig = Rig(cfg, {"NVDA-USD": 164.0})
     await rig.send(clock.bot("🔴 YẾU | MỞ SHORT NVDA @ 164.24\nVào 0.5% vốn (1/4 cỡ)"))
     pos = rig.trader.positions["NVDA-USD"]
-    assert pos.qty * 164.0 == pytest.approx(10_000 * 1.5 * 0.5 / 2.5, rel=0.01)  # 30% of equity
+    assert pos.qty * 164.0 == pytest.approx(10_000 * 3.0 * 0.5 / 2.5, rel=0.01)  # 300% x 0.5/2.5 = 60% of equity
+
+
+async def test_strong_tiers_get_strong_size(cfg, clock):
+    rig = Rig(cfg, {"ANTHROPIC-USD": 83.5, "NVDA-USD": 164.0})
+    await rig.send(clock.bot("🟢 CAO 🐋 ⭐ · 🌊 SWING (~1.4d) | MỞ LONG ANT @ 83.51\nSize 2.3% · 2 ví"))
+    assert rig.trader.positions["ANTHROPIC-USD"].qty * 83.5 == pytest.approx(40_000, rel=0.01)  # CAO = 400%
+    cfg.stock_bot.follow_signal_size = False
+    await rig.send(clock.bot("🟠 THĂM DÒ ⭐ · 🏔️ SWING DÀI (~4d) | MỞ SHORT NVDA @ 164.0\nSize 0.5% (1/4)"))
+    assert rig.trader.positions["NVDA-USD"].qty * 164.0 == pytest.approx(30_000, rel=0.01)  # not strong = 300%
 
 
 async def test_flat_size_when_not_following_signal(cfg, clock):
     cfg.stock_bot.follow_signal_size = False
     rig = Rig(cfg, {"NVDA-USD": 164.0})
     await rig.send(clock.bot("🔴 YẾU | MỞ SHORT NVDA @ 164.24\nVào 0.5% vốn (1/4 cỡ)"))
-    assert rig.trader.positions["NVDA-USD"].qty * 164.0 == pytest.approx(15_000, rel=0.01)
+    assert rig.trader.positions["NVDA-USD"].qty * 164.0 == pytest.approx(30_000, rel=0.01)
 
 
 async def test_small_call_size(cfg, clock):
@@ -197,26 +206,26 @@ async def test_small_call_size(cfg, clock):
     await rig.send(clock.msg("Short soxs 68 vol nhot"))
     await rig.send(clock.msg("Stop 70"))
     pos = rig.trader.positions["SOXS-USD"]
-    # "vol nhỏ" halves 150% -> 75% = 7,500; a 2.9% stop loses 2.2% < 5%, so no cut
-    assert pos.qty * 68.0 == pytest.approx(7_500, rel=0.01)
+    # "vol nhỏ" halves 300% -> 150% = 15,000; a 2.9% stop loses 4.4% < 12%, so no cut
+    assert pos.qty * 68.0 == pytest.approx(15_000, rel=0.01)
 
 
 async def test_wide_stop_shrinks_position_to_max_loss(cfg, clock):
     rig = Rig(cfg, {"NBIS-USD": 100.0})
     await rig.send(clock.msg("long scalp nbis stop 8%"))
     pos = rig.trader.positions["NBIS-USD"]
-    # 150% x 8% stop = 12% loss > 5% cap -> 5% / 8% = 62.5% of equity
-    assert pos.qty * 100.0 == pytest.approx(6_250, rel=0.01)
-    assert any("loses at most 5%" in r for r in rig.reports)
+    # 300% x 8% stop = 24% loss > 12% cap -> 12% / 8% = 150% of equity
+    assert pos.qty * 100.0 == pytest.approx(15_000, rel=0.01)
+    assert any("loses at most 12%" in r for r in rig.reports)
 
 
 async def test_total_exposure_cap(cfg, clock):
-    cfg.risk.max_total_size_pct = 200
+    cfg.risk.max_total_size_pct = 600
     rig = Rig(cfg, {"SOXL-USD": 61.0, "AMD-USD": 580.0})
     await rig.send(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"))
     await rig.send(clock.bot("🟢 MẠNH ⭐ | MỞ SHORT AMD @ 584.95\nVào 2.5% vốn"))
     amd = rig.trader.positions["AMD-USD"]
-    assert amd.qty * 580.0 == pytest.approx(5_000, rel=0.01)  # only 50% room left
+    assert amd.qty * 580.0 == pytest.approx(20_000, rel=0.01)  # 400% SOXL open: only 200% room left
     assert any("max_total_size_pct" in r for r in rig.reports)
 
 

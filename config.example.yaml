@@ -20,7 +20,7 @@ qfex:
   account_id:
 
 # Position sizes are a % of the subaccount's EQUITY (position value, not margin).
-# 150 = a position worth 1.5x the account, so a 1% move = 1.5% of the account.
+# 300 = a position worth 3x the account, so a 1% move = 3% of the account.
 # Leverage (under risk:) only decides how much margin that position ties up.
 
 # Automated "STOCK bot" whale-tracker signals ("🟢 MẠNH | MỞ LONG SOXL @ 60.92 / Vào 2.5% vốn").
@@ -28,8 +28,10 @@ stock_bot:
   enabled: true
   senders: [9298923970, 1442671131, 6293889179]   # STOCK bot, TrunK2510, Vinhdeptraihehe (they forward its signals)
   tiers: [manh, cao, yeu, tham_do]                # strength tiers to copy: MẠNH, CAO, YẾU, THĂM DÒ
-  size_pct: 150              # position value for a full-size signal, % of equity
-  follow_signal_size: true   # scale by the signal's own size: "Vào 2.5% vốn" = 150%, "0.5% (1/4 cỡ)" = 30%
+  size_pct: 300              # position value per signal, % of equity
+  strong_size_pct: 400       # for strong signals (strong_tiers)
+  strong_tiers: [manh, cao]  # MẠNH, CAO
+  follow_signal_size: true   # scale other tiers by their own size: "0.5% (1/4 cỡ)" = 0.5/2.5 x 300% = 60%
   full_size_pct: 2.5         # the signal size that counts as full size
   stop_loss_pct: 3           # protective stop, % from entry (the bot posts exits but no stop). null = none
   entry_delay_seconds: 0     # Trunk suggests waiting 5-10 min for off-hours signals (e.g. 300)
@@ -38,7 +40,7 @@ stock_bot:
 manual:
   enabled: true
   senders: [1442671131]    # TrunK2510
-  size_pct: 150            # position value per call, % of equity
+  size_pct: 300            # position value per call, % of equity
   small_size_factor: 0.5   # when he says "vol nhỏ" / "nhẹ"
   merge_window_seconds: 180   # combine "Long MU entry 606" + "Stl 601" + "Tp 1: 612" sent separately
   require_stop_loss: true  # do not trade a call until it has a stop loss
@@ -48,11 +50,11 @@ manual:
   entry_tolerance_pct: 0.3
 
 risk:
-  leverage: 10             # exchange leverage setting (capped per market); 150% size at 10x = 15% margin
+  leverage: 10             # exchange leverage setting (capped per market); 400% size at 10x = 40% margin
   max_open_positions: 5
-  max_size_pct_per_trade: 200    # position value, % of equity
-  max_total_size_pct: 400        # all open positions together, % of equity
-  max_loss_pct_per_trade: 5      # shrink a trade if hitting its stop would lose more than this % of equity
+  max_size_pct_per_trade: 400    # position value, % of equity
+  max_total_size_pct: 1200       # all open positions together, % of equity (margin limits it to ~900% at 10x)
+  max_loss_pct_per_trade: 12     # shrink a trade if hitting its stop would lose more than this % of equity
   max_price_deviation_pct: 3   # skip if QFEX price is this far from the signal's price
   slippage_pct: 0.5            # entries/exits are limit-IOC orders this far through the price
   move_sl_to_entry_after_tp1: true
