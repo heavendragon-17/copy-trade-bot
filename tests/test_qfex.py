@@ -1,0 +1,114 @@
+"""QFEX client request/response matching, against a fake websocket (no network)."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+
+import pytest
+
+from copybot.config import QfexCfg
+from copybot.exchange import qfex
+from copybot.exchange.qfex import QfexExchange
+
+
+
+class FakeWS:
+    def __init__(self, ex: QfexExchange, responder):
+        self.ex = ex
+        self.responder = responder
+        self.sent: list[dict] = []
+
+    async def send(self, raw: str) -> None:
+        msg = json.loads(raw)
+        self.sent.append(msg)
+        loop = asyncio.get_running_loop()
+        for i, resp in enumerate(self.responder(msg)):
+            loop.call_later(0.001 * (i + 1), self.ex._dispatch, resp)
+
+
+def make(responder) -> tuple[QfexExchange, FakeWS]:
+    ex = QfexExchange(QfexCfg(public_key="pk", secret_key="sk"), public=None)
+    ws = FakeWS(ex, responder)
+    ex._ws = ws
+    ex._ready.set()
+    return ex, ws
+
+
+def test_signature_matches_documented_scheme(monkeypatch):
+    monkeypatch.setattr(qfex.secrets, "token_hex", lambda n: "abc123")
+    monkeypatch.setattr(qfex.time, "time", lambda: 1760545414)
+    nonce, ts, sig = qfex.sign("secret")
+    assert (nonce, ts) == ("abc123", 1760545414)
+    assert sig == hmac.new(b"secret", b"abc123:1760545414", hashlib.sha256).hexdigest()
+
+
+async def test_ioc_collects_fills():
+    def responder(msg):
+        p = msg["params"]
+        base = {"order_id": "o1", "client_order_id": p["client_order_id"], "symbol": p["symbol"], "quantity": p["quantity"]}
+        return [
+            {"order_response": {**base, "status": "ACK", "quantity_remaining": p["quantity"]}},
+            {"fill_response": {"trade_id": "t1", "order_id": "o1", "price": 100.0, "quantity": 0.6}},
+            {"fill_response": {"trade_id": "t2", "order_id": "o1", "price": 101.0, "quantity": 0.4}},
+            {"fill_response": {"trade_id": "t2", "order_id": "o1", "price": 101.0, "quantity": 0.4}},  # duplicate
+            {"order_response": {**base, "status": "FILLED", "quantity_remaining": 0}},
+        ]
+
+    ex, ws = make(responder)
+    fill = await ex.ioc("AAPL-USD", "BUY", 1.0, 102.0, reduce_only=False)
+    sent = ws.sent[0]
+    assert sent["type"] == "add_order"
+    assert sent["params"]["order_type"] == "LIMIT" and sent["params"]["order_time_in_force"] == "IOC"
+    assert fill.qty == pytest.approx(1.0)
+    assert fill.avg_price == pytest.approx(100.4)
+    assert fill.status == "FILLED"
+    await ex.http.aclose()
+
+
+async def test_ioc_partial_from_quantity_remaining():
+    def responder(msg):
+        p = msg["params"]
+        return [{"order_response": {"order_id": "o2", "client_order_id": p["client_order_id"], "status": "IOC_CANCELLED",
+                                    "quantity": 2.0, "quantity_remaining": 1.5}}]
+
+    ex, _ = make(responder)
+    fill = await ex.ioc("AAPL-USD", "SELL", 2.0, 99.0, reduce_only=True)
+    assert fill.qty == pytest.approx(0.5) and fill.status == "IOC_CANCELLED"
+    await ex.http.aclose()
+
+
+async def test_stop_place_modify_cancel():
+    def responder(msg):
+        t, p = msg["type"], msg["params"]
+        if t == "add_order":
+            return [{"order_response": {"order_id": "s1", "client_order_id": p["client_order_id"], "symbol": p["symbol"],
+                                        "type": p["order_type"], "status": "ACK"}}]
+        if t == "modify_stop_order":
+            return [{"order_response": {"order_id": "s2", "symbol": p["symbol"], "type": p["order_type"], "status": "MODIFIED"}}]
+        if t == "cancel_stop_order":
+            return [{"order_response": {"order_id": p["stop_order_id"], "status": "CANCELLED"}}]
+        return []
+
+    ex, ws = make(responder)
+    sid = await ex.place_stop("NVDA-USD", "SELL", "STOP_LOSS", 1.0, 140.0)
+    assert sid == "s1"
+    assert ws.sent[0]["params"]["price"] == 140.0 and ws.sent[0]["params"]["order_type"] == "STOP_LOSS"
+    new = await ex.modify_stop("s1", "NVDA-USD", "SELL", "STOP_LOSS", 1.0, 145.0)
+    assert new == "s2"
+    assert await ex.cancel_stop("s2") is True
+    await ex.http.aclose()
+
+
+async def test_error_response_fails_only_the_matching_request():
+    def responder(msg):
+        p = msg["params"]
+        return [{"err": {"error_code": "InvalidOrder", "message": "bad price",
+                         "incoming_message": {"type": "add_order", "params": {"client_order_id": p["client_order_id"]}}}}]
+
+    ex, _ = make(responder)
+    assert await ex.place_stop("NVDA-USD", "SELL", "STOP_LOSS", 1.0, 140.0) is None
+    fill = await ex.ioc("NVDA-USD", "BUY", 1.0, 150.0, reduce_only=False)
+    assert fill.qty == 0 and fill.status.startswith("ERROR")
+    await ex.http.aclose()

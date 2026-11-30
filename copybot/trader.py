@@ -1,0 +1,510 @@
+"""Turn parsed actions into QFEX orders, with sizing and safety checks."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Awaitable, Callable
+
+from .config import Config
+from .exchange.base import Exchange
+from .models import Action, ClosePosition, ManagePosition, OpenPosition, ResizePosition, Skipped
+from .state import Position, StateStore, TpOrder
+from .symbols import SymbolBook, SymbolInfo
+
+log = logging.getLogger(__name__)
+
+Notify = Callable[[str], Awaitable[object]]
+
+MAX_STOP_DISTANCE = 0.25  # a stop further than 25% from price is assumed to be for another symbol
+
+
+class Trader:
+    def __init__(self, cfg: Config, exchange: Exchange, book: SymbolBook, store: StateStore,
+                 notify: Notify | None = None):
+        self.cfg = cfg
+        self.ex = exchange
+        self.book = book
+        self.store = store
+        self.notify = notify
+        self.positions: dict[str, Position] = store.load()
+        self._leverage_set: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+        self._prices: dict[str, float] = {}
+        self._prices_at = 0.0
+        self.tag = "" if cfg.live else "[DRY RUN] "
+
+    # -- entry points ----------------------------------------------------------
+    async def handle(self, actions: list[Action]) -> None:
+        for a in actions:
+            if isinstance(a, OpenPosition) and a.source == "stock_bot" and self.cfg.stock_bot.entry_delay_seconds > 0:
+                asyncio.create_task(self._delayed(a, self.cfg.stock_bot.entry_delay_seconds))
+                continue
+            async with self._lock:
+                try:
+                    await self._dispatch(a)
+                except Exception:  # noqa: BLE001 - one bad action must not stop the bot
+                    log.exception("Failed to handle %s", a)
+                    await self._report(f"⚠️ Error handling message #{a.msg_id}; see the log.")
+
+    async def poll(self) -> None:
+        async with self._lock:
+            try:
+                await self._poll()
+            except Exception:  # noqa: BLE001
+                log.exception("Poll failed")
+
+    # -- dispatch --------------------------------------------------------------
+    async def _delayed(self, a: OpenPosition, delay: float) -> None:
+        log.info("Waiting %ss before entering %s %s (#%s)", delay, a.side, a.ticker, a.msg_id)
+        await asyncio.sleep(delay)
+        await self.handle_now(a)
+
+    async def handle_now(self, a: Action) -> None:
+        async with self._lock:
+            try:
+                await self._dispatch(a)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to handle %s", a)
+
+    async def _dispatch(self, a: Action) -> None:
+        if isinstance(a, Skipped):
+            log.info("Skip #%s: %s", a.msg_id, a.reason)
+        elif isinstance(a, OpenPosition):
+            await self._open(a)
+        elif isinstance(a, ClosePosition):
+            await self._close(a)
+        elif isinstance(a, ResizePosition):
+            await self._resize(a)
+        elif isinstance(a, ManagePosition):
+            await self._manage(a)
+
+    # -- helpers ---------------------------------------------------------------
+    async def _report(self, text: str) -> None:
+        text = self.tag + text
+        log.info(text)
+        if self.notify:
+            try:
+                await self.notify(text)
+            except Exception:  # noqa: BLE001
+                log.warning("Could not send notification", exc_info=True)
+
+    async def _skip(self, a: Action, reason: str) -> None:
+        await self._report(f"⏭ Not copying #{a.msg_id} ({getattr(a, 'ticker', '')}): {reason}")
+
+    async def _price(self, symbol: str) -> float | None:
+        if time.monotonic() - self._prices_at > 3:
+            self._prices = await self.ex.last_prices()
+            self._prices_at = time.monotonic()
+        return self._prices.get(symbol)
+
+    def _save(self) -> None:
+        self.store.save(self.positions)
+
+    def _info(self, ticker: str | None) -> SymbolInfo | None:
+        return self.book.resolve(ticker) if ticker else None
+
+    def _position_for(self, ticker: str | None) -> Position | None:
+        info = self._info(ticker)
+        return self.positions.get(info.symbol) if info else None
+
+    async def _ensure_leverage(self, symbol: str, lev: float) -> None:
+        if self._leverage_set.get(symbol) != lev:
+            await self.ex.set_leverage(symbol, lev)
+            self._leverage_set[symbol] = lev
+
+    @staticmethod
+    def _deviation_pct(price: float, ref: float) -> float:
+        return abs(price - ref) / ref * 100
+
+    def _slipped(self, info: SymbolInfo, price: float, side: str) -> float:
+        s = self.cfg.risk.slippage_pct / 100
+        return info.round_price(price * (1 + s) if side == "BUY" else price * (1 - s))
+
+    @staticmethod
+    def _valid_stop(pos_long: bool, stop: float, price: float) -> bool:
+        """Right side of the price, and close enough to plausibly belong to this symbol."""
+        ok_side = stop < price if pos_long else stop > price
+        return ok_side and abs(stop - price) / price <= MAX_STOP_DISTANCE
+
+    async def _pick_position(self, a: ManagePosition) -> Position | None:
+        """For an implied symbol, prefer the recent position that a quoted price level fits."""
+        level = a.stop_loss if a.stop_loss is not None else a.take_profit
+        if level is not None and len(a.candidates) > 1:
+            for t in a.candidates:
+                pos = self._position_for(t)
+                if not pos:
+                    continue
+                price = await self._price(pos.symbol) or pos.entry_price
+                fits = (self._valid_stop(pos.is_long, level, price) if a.stop_loss is not None
+                        else self._valid_tp(pos.is_long, level, pos.entry_price))
+                if fits:
+                    return pos
+        return self._position_for(a.ticker)
+
+    @staticmethod
+    def _valid_tp(pos_long: bool, tp: float, entry: float) -> bool:
+        if not entry:
+            return False
+        ok_side = tp > entry if pos_long else tp < entry
+        return ok_side and abs(tp - entry) / entry <= 0.5
+
+    # -- open ------------------------------------------------------------------
+    async def _open(self, a: OpenPosition) -> None:
+        info = self._info(a.ticker)
+        if not info:
+            return await self._skip(a, f"no QFEX market for '{a.ticker}' (map it under symbols: in config.yaml)")
+        if info.status != "ACTIVE":
+            return await self._skip(a, f"{info.symbol} is {info.status}")
+        if info.symbol in self.positions:
+            return await self._skip(a, f"already have a {self.positions[info.symbol].side} {info.symbol} position from the bot")
+        if len(self.positions) >= self.cfg.risk.max_open_positions:
+            return await self._skip(a, f"max_open_positions ({self.cfg.risk.max_open_positions}) reached")
+
+        price = await self._price(info.symbol)
+        if not price:
+            return await self._skip(a, f"no QFEX price for {info.symbol}")
+        is_long = a.side == "long"
+        ref = a.ref_price
+        if a.entry_low is not None and a.entry_high is not None:
+            ref = min(max(price, a.entry_low), a.entry_high)  # nearest point of the entry zone
+        if ref and self._deviation_pct(price, ref) > self.cfg.risk.max_price_deviation_pct:
+            return await self._skip(a, f"QFEX {info.symbol} is at {price}, {self._deviation_pct(price, ref):.1f}% from the signal's {ref} "
+                                       f"(max {self.cfg.risk.max_price_deviation_pct}%)")
+
+        # Stop loss
+        sl_price, sl_pct = a.stop_loss, a.stop_loss_pct
+        if sl_price is None and sl_pct is None:
+            sl_pct = self.cfg.stock_bot.stop_loss_pct if a.source == "stock_bot" else self.cfg.manual.default_stop_loss_pct
+        if sl_price is not None and not self._valid_stop(is_long, sl_price, price):
+            return await self._skip(a, f"stop loss {sl_price} does not fit {info.symbol} at {price} "
+                                       f"(wrong side, or more than {MAX_STOP_DISTANCE:.0%} away)")
+
+        # Size: margin = % of available balance, notional = margin x leverage
+        if a.source == "stock_bot":
+            pct = (a.size_pct or self.cfg.stock_bot.default_size_pct) * self.cfg.stock_bot.size_multiplier
+        else:
+            pct = self.cfg.manual.size_pct * (self.cfg.manual.small_size_factor if a.small else 1.0)
+        pct = min(pct, self.cfg.risk.max_margin_pct_per_trade)
+        balance = await self.ex.balance()
+        used = sum(p.margin for p in self.positions.values())
+        margin = balance * pct / 100
+        if used + margin > (balance + used) * self.cfg.risk.max_total_margin_pct / 100:
+            return await self._skip(a, f"would exceed max_total_margin_pct ({self.cfg.risk.max_total_margin_pct}%)")
+        lev = min(self.cfg.risk.leverage, info.max_leverage)
+
+        # Market now, or rest a limit order at the caller's entry zone
+        use_limit = False
+        limit_px = None
+        if a.entry_type == "limit" and a.entry_low is not None:
+            tol = self.cfg.manual.entry_tolerance_pct / 100
+            at_entry = price <= a.entry_high * (1 + tol) if is_long else price >= a.entry_low * (1 - tol)
+            if not at_entry:
+                use_limit = True
+                limit_px = info.round_price(a.entry_high if is_long else a.entry_low)
+        entry_px = limit_px or price
+        qty = info.floor_qty(margin * lev / entry_px)
+        if qty < float(info.min_qty):
+            return await self._skip(a, f"size {qty} is below the {info.symbol} minimum {info.min_qty} "
+                                       f"({pct:.2f}% of ${balance:,.2f} at {lev:g}x)")
+        await self._ensure_leverage(info.symbol, lev)
+
+        pos = Position(symbol=info.symbol, ticker=a.ticker, side=a.side, source=a.source, msg_id=a.msg_id,
+                       opened_at=time.time(), margin=qty * entry_px / lev, leverage=lev,
+                       sl_price=sl_price, sl_pct=sl_pct, tp_prices=list(a.take_profits))
+        if use_limit:
+            oid = await self.ex.place_limit(info.symbol, pos.entry_side, qty, limit_px)
+            if not oid:
+                return await self._skip(a, "QFEX did not accept the limit order")
+            pos.pending_id, pos.pending_price, pos.pending_qty = oid, limit_px, qty
+            pos.pending_expires = time.time() + self.cfg.manual.limit_order_ttl_minutes * 60
+            pos.entry_price = limit_px
+            self.positions[info.symbol] = pos
+            self._save()
+            return await self._report(
+                f"🕒 LIMIT {a.side.upper()} {info.symbol} {qty:g} @ {limit_px} (market {price}), SL {sl_price or f'{sl_pct}%'}"
+                f", TP {a.take_profits or '-'} · {pct:.2f}% margin, {lev:g}x · {a.source} #{a.msg_id}")
+
+        fill = await self.ex.ioc(info.symbol, pos.entry_side, qty, self._slipped(info, price, pos.entry_side), reduce_only=False)
+        if fill.qty <= 0:
+            return await self._skip(a, f"entry order not filled ({fill.status})")
+        pos.qty = pos.orig_qty = fill.qty
+        pos.entry_price = fill.avg_price
+        pos.margin = fill.qty * fill.avg_price / lev
+        self._apply_sl_pct(pos)
+        pos.tp_prices = [tp for tp in pos.tp_prices if self._valid_tp(is_long, tp, pos.entry_price)]
+        self.positions[info.symbol] = pos
+        self._save()
+        await self._sync_orders(pos, place_tps=True)
+        await self._report(
+            f"✅ OPEN {a.side.upper()} {info.symbol} {pos.qty:g} @ {pos.entry_price:g} · margin ${pos.margin:,.2f} ({pct:.2f}%), {lev:g}x"
+            f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · {a.source} #{a.msg_id}")
+
+    def _apply_sl_pct(self, pos: Position) -> None:
+        if pos.sl_price is None and pos.sl_pct:
+            f = 1 - pos.sl_pct / 100 if pos.is_long else 1 + pos.sl_pct / 100
+            info = self.book.by_symbol[pos.symbol]
+            pos.sl_price = info.round_price(pos.entry_price * f)
+
+    # -- close / reduce ----------------------------------------------------------
+    async def _close(self, a: ClosePosition) -> None:
+        pos = self._position_for(a.ticker)
+        if not pos:
+            return log.info("#%s close %s: no bot position, nothing to do", a.msg_id, a.ticker)
+        if a.side and a.side != pos.side:
+            return await self._skip(a, f"exit is for a {a.side} but the bot holds a {pos.side} {pos.symbol}")
+        if pos.pending_id:
+            await self.ex.cancel(pos.symbol, pos.pending_id)
+            pos.pending_id = None
+        if pos.qty <= 0:
+            await self._cleanup(pos)
+            return await self._report(f"❌ Cancelled unfilled {pos.symbol} entry ({a.note or a.source} #{a.msg_id})")
+        await self._reduce(pos, pos.qty, f"{a.note or 'close'} #{a.msg_id}")
+
+    async def _reduce(self, pos: Position, qty: float, reason: str) -> None:
+        info = self.book.by_symbol[pos.symbol]
+        qty = info.floor_qty(min(qty, pos.qty))
+        if pos.qty - qty < float(info.min_qty):
+            qty = pos.qty  # do not leave a remainder too small to trade
+        if qty <= 0:
+            return
+        price = await self._price(pos.symbol) or pos.entry_price
+        fill = await self.ex.ioc(pos.symbol, pos.exit_side, qty, self._slipped(info, price, pos.exit_side), reduce_only=True)
+        if fill.qty <= 0:
+            return await self._report(f"⚠️ Could not close {qty:g} {pos.symbol} ({fill.status}); will keep trying on the next signal")
+        pnl = (fill.avg_price - pos.entry_price) * fill.qty * (1 if pos.is_long else -1)
+        pos.qty = max(0.0, pos.qty - fill.qty)
+        pos.closed_qty += fill.qty
+        done = pos.qty <= info.half_lot
+        await self._report(f"{'🏁 CLOSED' if done else '💰 PARTIAL'} {pos.symbol} {fill.qty:g} @ {fill.avg_price:g} "
+                           f"(entry {pos.entry_price:g}, PnL ${pnl:+,.2f}) · {reason}")
+        if done:
+            await self._cleanup(pos)
+        else:
+            self._save()
+            await self._sync_orders(pos)
+
+    async def _cleanup(self, pos: Position) -> None:
+        if pos.sl_id:
+            await self.ex.cancel_stop(pos.sl_id)
+        for tp in pos.tps:
+            if tp.id:
+                await self.ex.cancel_stop(tp.id)
+        if pos.pending_id:
+            await self.ex.cancel(pos.symbol, pos.pending_id)
+        self.positions.pop(pos.symbol, None)
+        self._save()
+
+    # -- resize (STOCK bot TĂNG / GIẢM) -----------------------------------------
+    async def _resize(self, a: ResizePosition) -> None:
+        pos = self._position_for(a.ticker)
+        if not pos or pos.side != a.side or pos.qty <= 0:
+            return await self._skip(a, f"resize {a.from_pct}%→{a.to_pct}% but the bot holds no {a.side} {a.ticker}")
+        info = self.book.by_symbol[pos.symbol]
+        if a.to_pct < a.from_pct:
+            frac = 1 - a.to_pct / a.from_pct
+            return await self._reduce(pos, pos.qty * frac, f"STOCK bot reduce {a.from_pct}%→{a.to_pct}% #{a.msg_id}")
+        price = await self._price(pos.symbol)
+        if not price:
+            return
+        add_pct = (a.to_pct - a.from_pct) * self.cfg.stock_bot.size_multiplier
+        total_pct = min(a.to_pct * self.cfg.stock_bot.size_multiplier, self.cfg.risk.max_margin_pct_per_trade)
+        balance = await self.ex.balance()
+        add_margin = min(balance * add_pct / 100, max(0.0, (balance + pos.margin) * total_pct / 100 - pos.margin))
+        qty = info.floor_qty(add_margin * pos.leverage / price)
+        if qty < float(info.min_qty):
+            return await self._skip(a, "increase too small to trade, or already at max_margin_pct_per_trade")
+        fill = await self.ex.ioc(pos.symbol, pos.entry_side, qty, self._slipped(info, price, pos.entry_side), reduce_only=False)
+        if fill.qty <= 0:
+            return await self._skip(a, f"add order not filled ({fill.status})")
+        pos.entry_price = (pos.entry_price * pos.qty + fill.avg_price * fill.qty) / (pos.qty + fill.qty)
+        pos.qty += fill.qty
+        pos.orig_qty += fill.qty
+        pos.margin += fill.qty * fill.avg_price / pos.leverage
+        self._save()
+        await self._sync_orders(pos)
+        await self._report(f"➕ ADD {pos.symbol} {fill.qty:g} @ {fill.avg_price:g} → {pos.qty:g} total · STOCK bot {a.from_pct}%→{a.to_pct}% #{a.msg_id}")
+
+    # -- caller follow-ups ------------------------------------------------------
+    async def _manage(self, a: ManagePosition) -> None:
+        pos = await self._pick_position(a)
+        if not pos:
+            return log.info("#%s follow-up for %s: no bot position, nothing to do", a.msg_id, a.ticker)
+        price = await self._price(pos.symbol) or pos.entry_price
+        filled = pos.qty > 0
+
+        if a.partial and filled:
+            frac = a.close_fraction or self.cfg.manual.tp1_close_fraction
+            to_close = frac * pos.orig_qty - pos.closed_qty
+            if to_close > self.book.by_symbol[pos.symbol].half_lot:
+                await self._reduce(pos, to_close, f"caller took {frac:.0%} profit #{a.msg_id}")
+                if pos.symbol not in self.positions:
+                    return
+            else:
+                log.info("#%s partial %.0f%%: already %.0f%% closed", a.msg_id, frac * 100, pos.closed_qty / pos.orig_qty * 100)
+
+        if a.move_sl_to_entry and filled:
+            in_profit = price > pos.entry_price if pos.is_long else price < pos.entry_price
+            if not in_profit:
+                await self._skip(a, f"stop to breakeven: {pos.symbol} at {price} is not above/below entry {pos.entry_price}")
+            elif pos.sl_price != pos.entry_price:
+                pos.sl_price = pos.entry_price
+                await self._sync_orders(pos)
+                await self._report(f"🛡 {pos.symbol} stop loss moved to entry {pos.entry_price:g} · #{a.msg_id}")
+
+        if a.stop_loss is not None:
+            if not self._valid_stop(pos.is_long, a.stop_loss, price):
+                await self._skip(a, f"stop {a.stop_loss} is on the wrong side of {pos.symbol} price {price}")
+            else:
+                pos.sl_price = a.stop_loss
+                await self._sync_orders(pos)
+                await self._report(f"🛡 {pos.symbol} stop loss set to {a.stop_loss:g} · #{a.msg_id}")
+
+        if a.take_profit is not None:
+            if not self._valid_tp(pos.is_long, a.take_profit, pos.entry_price):
+                log.info("#%s ignoring take-profit %s for %s (entry %s)", a.msg_id, a.take_profit, pos.symbol, pos.entry_price)
+            elif not filled:
+                if a.take_profit not in pos.tp_prices:
+                    pos.tp_prices.append(a.take_profit)
+                    self._save()
+            else:
+                await self._set_tp(pos, a.tp_index or (1 if not pos.tps else max(t.idx for t in pos.tps) + 1), a.take_profit)
+                await self._report(f"🎯 {pos.symbol} take-profit {a.tp_index or ''} at {a.take_profit:g} · #{a.msg_id}")
+        self._save()
+
+    async def _set_tp(self, pos: Position, idx: int, price: float) -> None:
+        info = self.book.by_symbol[pos.symbol]
+        existing = next((t for t in pos.tps if t.idx == idx), None)
+        others = sum(t.qty for t in pos.tps if t is not existing)
+        if idx == 1:
+            qty = info.floor_qty(min(pos.orig_qty * self.cfg.manual.tp1_close_fraction, pos.qty - others))
+        else:
+            qty = info.floor_qty(pos.qty - others)
+        if qty <= 0:
+            return
+        if existing and existing.id:
+            new_id = await self.ex.modify_stop(existing.id, pos.symbol, pos.exit_side, "TAKE_PROFIT", qty, price)
+            if new_id:
+                existing.id, existing.price, existing.qty = new_id, price, qty
+                return
+            await self.ex.cancel_stop(existing.id)
+            pos.tps.remove(existing)
+        elif existing:
+            pos.tps.remove(existing)
+        tp_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "TAKE_PROFIT", qty, price)
+        pos.tps.append(TpOrder(idx=idx, price=price, qty=qty, id=tp_id))
+        self._save()
+
+    # -- exchange-side protective orders ----------------------------------------
+    async def _sync_orders(self, pos: Position, place_tps: bool = False) -> None:
+        """Make the SL order match pos.qty / pos.sl_price; keep TP orders within pos.qty."""
+        info = self.book.by_symbol[pos.symbol]
+        if pos.qty <= 0:
+            return
+        if pos.sl_price is not None:
+            if pos.sl_id:
+                new_id = await self.ex.modify_stop(pos.sl_id, pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+                if new_id is None:  # modify failed: replace it
+                    await self.ex.cancel_stop(pos.sl_id)
+                    new_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+                pos.sl_id = new_id
+            else:
+                pos.sl_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+            pos.sl_qty = pos.qty
+            if not pos.sl_id:
+                await self._report(f"⚠️ Could not place the stop loss for {pos.symbol}; it will be retried")
+
+        if place_tps and pos.tp_prices and not pos.tps:
+            # TP1 closes tp1_close_fraction; later TPs split the rest. A single TP leaves the
+            # rest running (the caller usually moves the stop to entry after TP1).
+            prices = pos.tp_prices
+            first = info.floor_qty(pos.qty * self.cfg.manual.tp1_close_fraction)
+            plan = [first]
+            if len(prices) > 1:
+                rest = pos.qty - first
+                each = info.floor_qty(rest / (len(prices) - 1))
+                plan += [each] * (len(prices) - 2) + [info.floor_qty(rest - each * (len(prices) - 2))]
+            for i, (px, q) in enumerate(zip(prices, plan), start=1):
+                if q > 0:
+                    tp_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "TAKE_PROFIT", q, px)
+                    pos.tps.append(TpOrder(idx=i, price=px, qty=q, id=tp_id))
+
+        # Shrink take-profits (last first) if the position is now smaller than they add up to.
+        excess = sum(t.qty for t in pos.tps) - pos.qty
+        for tp in sorted(pos.tps, key=lambda t: -t.idx):
+            if excess <= info.half_lot:
+                break
+            new_q = info.floor_qty(tp.qty - excess)
+            if new_q <= 0:
+                if tp.id:
+                    await self.ex.cancel_stop(tp.id)
+                excess -= tp.qty
+                pos.tps.remove(tp)
+            else:
+                if tp.id:
+                    tp.id = await self.ex.modify_stop(tp.id, pos.symbol, pos.exit_side, "TAKE_PROFIT", new_q, tp.price) or tp.id
+                excess -= tp.qty - new_q
+                tp.qty = new_q
+        self._save()
+
+    # -- periodic reconciliation ------------------------------------------------
+    async def _poll(self) -> None:
+        await self.ex.tick()
+        if not self.positions:
+            return
+        actual = await self.ex.positions()
+        now = time.time()
+        for pos in list(self.positions.values()):
+            info = self.book.by_symbol[pos.symbol]
+            held = abs(actual.get(pos.symbol, 0.0))
+
+            if pos.pending_id:
+                filled = max(await self.ex.limit_filled(pos.symbol, pos.pending_id), min(held, pos.pending_qty))
+                if filled > pos.qty + info.half_lot:
+                    first_fill = pos.qty == 0
+                    pos.qty = filled
+                    pos.entry_price = pos.pending_price or pos.entry_price
+                    pos.margin = pos.qty * pos.entry_price / pos.leverage
+                    if first_fill:
+                        self._apply_sl_pct(pos)
+                        await self._report(f"✅ FILLED limit {pos.side.upper()} {pos.symbol} {pos.qty:g} @ {pos.entry_price:g}")
+                complete = pos.qty >= pos.pending_qty - info.half_lot
+                expired = pos.pending_expires is not None and now > pos.pending_expires
+                if expired and not complete:
+                    await self.ex.cancel(pos.symbol, pos.pending_id)
+                if complete or expired:
+                    pos.pending_id = None
+                    if pos.qty <= 0:
+                        await self._report(f"⌛ Limit entry for {pos.symbol} expired unfilled; cancelled")
+                        self.positions.pop(pos.symbol, None)
+                        continue
+                    pos.orig_qty = pos.qty
+                    pos.tp_prices = [tp for tp in pos.tp_prices if self._valid_tp(pos.is_long, tp, pos.entry_price)]
+                    await self._sync_orders(pos, place_tps=True)
+                elif pos.qty > 0 and pos.sl_qty != pos.qty:
+                    await self._sync_orders(pos)
+                continue
+
+            if held < pos.qty - info.half_lot:  # the exchange reduced it: a TP or SL triggered
+                diff = pos.qty - held
+                pos.qty = held
+                pos.closed_qty += diff
+                if held <= info.half_lot:
+                    await self._report(f"🏁 {pos.symbol} position closed on QFEX (stop loss / take-profit hit)")
+                    await self._cleanup(pos)  # cancels any stop / take-profit orders left over
+                    continue
+                # Take-profits fill in order: drop the ones this reduction used up.
+                consumed = diff
+                for tp in sorted(pos.tps, key=lambda t: t.idx):
+                    if tp.qty <= consumed + info.half_lot:
+                        consumed -= tp.qty
+                        pos.tps.remove(tp)
+                await self._report(f"💰 {pos.symbol} take-profit filled {diff:g}; {held:g} left")
+                if self.cfg.risk.move_sl_to_entry_after_tp1:
+                    price = await self._price(pos.symbol) or 0
+                    if (price > pos.entry_price) if pos.is_long else (price < pos.entry_price):
+                        pos.sl_price = pos.entry_price
+                await self._sync_orders(pos)
+            elif pos.sl_price is not None and not pos.sl_id:
+                await self._sync_orders(pos)  # retry a stop that failed to place
+        self._save()

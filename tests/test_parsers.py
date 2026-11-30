@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+from copybot.models import ClosePosition, ManagePosition, OpenPosition, ResizePosition, Skipped
+from copybot.parsing import stock_bot
+from copybot.router import Router
+from copybot.symbols import SymbolBook
+from copybot.textutil import normalize, parse_number
+
+from .conftest import REFDATA
+
+
+def router(cfg):
+    book = SymbolBook(REFDATA, cfg.symbols)
+    return Router(cfg, book.known_tickers())
+
+
+# -- helpers -------------------------------------------------------------------
+def test_parse_number_formats():
+    assert parse_number("7,234.0") == 7234.0
+    assert parse_number("135,000$") == 135000
+    assert parse_number("50,5") == 50.5
+    assert parse_number("620+") == 620
+    assert normalize("STL dưới 89") == "stl duoi 89"
+
+
+# -- STOCK bot -------------------------------------------------------------------
+def test_bot_open_old_format():
+    s = stock_bot.parse("🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn · ví 0x9d9c…b3a8 mua $135k")
+    assert (s.action, s.side, s.ticker, s.price, s.size_pct, s.tier) == ("open", "long", "SOXL", 60.92, 2.5, "manh")
+
+
+def test_bot_open_new_format_and_thousands():
+    s = stock_bot.parse("🟠 THĂM DÒ ⭐ · 🏔️ SWING DÀI (~4d) | MỞ SHORT SP500 @ 7,234.0\nSize 0.5% (1/4) · 2 ví $108k")
+    assert (s.action, s.side, s.ticker, s.price, s.size_pct, s.tier) == ("open", "short", "SP500", 7234.0, 0.5, "tham_do")
+
+
+def test_bot_close_and_increase():
+    c = stock_bot.parse("⚪ THOÁT | ĐÓNG LONG SOXL @ 65.06\nLãi +2.37% (vào 63.55 lúc 13/11 15:42)")
+    assert (c.action, c.side, c.ticker, c.price) == ("close", "long", "SOXL", 65.06)
+    i = stock_bot.parse("🔴 YẾU 🐋 | TĂNG SHORT NVDA @ 165.01\n1.7% → 5.0% vốn · 7 ví cùng phe")
+    assert (i.action, i.from_pct, i.to_pct) == ("increase", 1.7, 5.0)
+
+
+def test_whale_alert_is_not_a_signal():
+    assert stock_bot.parse("↗ HIP-3 · Tăng short XYZ100 12.0% → 16.9% vốn @ 27,566\n0xe653…e6d2 bán $129k") is None
+
+
+def test_bot_duplicates_and_tiers(cfg, clock):
+    cfg.stock_bot.tiers = ["manh", "cao"]
+    r = router(cfg)
+    text = "🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"
+    assert isinstance(r.process(clock.bot(text))[0], OpenPosition)
+    assert isinstance(r.process(clock.msg(text, fwd="Stock bot"))[0], Skipped)  # admin re-post
+    weak = r.process(clock.bot("🔴 YẾU | MỞ SHORT NVDA @ 164.24\nVào 0.5% vốn (1/4 cỡ)"))
+    assert isinstance(weak[0], Skipped) and "tier" in weak[0].reason
+
+
+def test_bot_close_and_resize_actions(cfg, clock):
+    r = router(cfg)
+    [c] = r.process(clock.bot("⚪ THOÁT | ĐÓNG SHORT NVDA @ 128.40\nLãi +14.46%"))
+    assert isinstance(c, ClosePosition) and c.side == "short" and c.ticker == "NVDA"
+    [z] = r.process(clock.bot("🔴 YẾU 🐋 | TĂNG SHORT NVDA @ 165.01\n1.7% → 5.0% vốn"))
+    assert isinstance(z, ResizePosition) and (z.from_pct, z.to_pct) == (1.7, 5.0)
+
+
+# -- manual calls ----------------------------------------------------------------
+def test_call_split_over_messages(cfg, clock):
+    r = router(cfg)
+    assert r.process(clock.msg("Long MU entry 606")) == []
+    [o] = r.process(clock.msg("Stl 601"))
+    assert isinstance(o, OpenPosition)
+    assert (o.ticker, o.side, o.entry_type, o.entry_low, o.stop_loss) == ("MU", "long", "limit", 606, 601)
+    tps = r.process(clock.msg("Tp 1: 612\nTp 2: 620+"))
+    assert [(t.tp_index, t.take_profit) for t in tps] == [(1, 612), (2, 620)]
+
+
+def test_call_in_one_message(cfg, clock):
+    r = router(cfg)
+    [o] = r.process(clock.msg("LONG MSTR \nentry now - 90\nSTL dưới 89\nTp quanh vùng 94"))
+    assert (o.ticker, o.side, o.entry_type, o.ref_price, o.stop_loss, o.take_profits) == ("MSTR", "long", "market", 90, 89, [94])
+
+
+def test_limit_zone_short_with_two_tps(cfg, clock):
+    r = router(cfg)
+    [o] = r.process(clock.msg("canh limit short 150-151 NVDA stop  153\n\nTP1: 147\nTP2:  143"))
+    assert (o.side, o.entry_type, o.entry_low, o.entry_high, o.stop_loss, o.take_profits) == ("short", "limit", 150, 151, 153, [147, 143])
+
+
+def test_entry_now_range_and_percent_stop(cfg, clock):
+    r = router(cfg)
+    [o] = r.process(clock.msg("Short sndk entry sndk now - 840\n\nStl 852"))
+    assert (o.ticker, o.entry_type, o.ref_price, o.stop_loss) == ("SNDK", "market", 840, 852)
+    [p] = r.process(clock.msg("long scalp nbis stop 2%", after=600))
+    assert (p.ticker, p.entry_type, p.stop_loss, p.stop_loss_pct) == ("NBIS", "market", None, 2.0)
+
+
+def test_small_size_follow_up(cfg, clock):
+    r = router(cfg)
+    assert r.process(clock.msg("Short soxs 68 vol nhot")) == []
+    assert r.process(clock.msg("Nhỏ")) == []
+    [o] = r.process(clock.msg("Stop 70"))
+    assert (o.ticker, o.side, o.entry_low, o.stop_loss, o.small) == ("SOXS", "short", 68, 70, True)
+
+
+def test_call_without_stop_expires(cfg, clock):
+    r = router(cfg)
+    assert r.process(clock.msg("e TRunk đang canh limit buy NVDA")) == []
+    [s] = r.tick(clock.t + __import__("datetime").timedelta(seconds=cfg.manual.merge_window_seconds + 1))
+    assert isinstance(s, Skipped) and "stop loss" in s.reason
+
+
+def test_ambiguous_tickers_are_not_symbols(cfg, clock):
+    r = router(cfg)  # BE and NOW are QFEX tickers in the test refdata
+    r.process(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"))
+    [m] = r.process(clock.msg("ae nào tp rồi thì stl BE nha!"))
+    assert m.ticker == "SOXL" and m.move_sl_to_entry
+
+
+# -- management ------------------------------------------------------------------
+def test_management_messages(cfg, clock):
+    r = router(cfg)
+    r.process(clock.bot("🟢 MẠNH ⭐ | MỞ SHORT AMD @ 584.95\nVào 2.1% vốn"))
+    [be] = r.process(clock.msg("Lệnh amd ae set stl be đi nhá, giá chạy đc 1 khúc nhot r"))
+    assert be.ticker == "AMD" and be.move_sl_to_entry and not be.partial
+    [third] = r.process(clock.msg("Mình Tp 1/3 lệnh amd nhá"))
+    assert third.partial and abs(third.close_fraction - 1 / 3) < 1e-9 and third.take_profit is None
+    [full] = r.process(clock.msg("Amd mình full tp 10% nha, nghit cuối tuần nha ae! G9"))
+    assert isinstance(full, ClosePosition) and full.ticker == "AMD"
+
+
+def test_tp_number_is_not_a_price(cfg, clock):
+    r = router(cfg)
+    r.process(clock.msg("Short sndk entry sndk now - 840\n\nStl 852"))
+    [m] = r.process(clock.msg("Tp 1 nha ae", after=600))
+    assert m.partial and m.take_profit is None and m.ticker == "SNDK"
+    assert r.process(clock.msg("Cbi tp 2")) == []
+
+
+def test_tp_price_and_stop_follow_ups(cfg, clock):
+    r = router(cfg)
+    r.process(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 63.55\nVào 2.5% vốn"))
+    [sl] = r.process(clock.msg("Stl 62.6 ae"))
+    assert sl.ticker == "SOXL" and sl.stop_loss == 62.6
+    r.process(clock.bot("🔴 YẾU | MỞ LONG ANT @ 98.02\nVào 0.6% vốn (1/4 cỡ)"))
+    [tp] = r.process(clock.msg("Tp 100$ nha ae"))
+    assert tp.ticker == "ANT" and tp.take_profit == 100 and not tp.partial
+
+
+def test_prepare_words_do_not_trade(cfg, clock):
+    r = router(cfg)
+    r.process(clock.bot("🟢 MẠNH | MỞ LONG SOXL @ 63.55\nVào 2.5% vốn"))
+    assert r.process(clock.msg("Hiện Chưa có signal out nhưng\nAe cũng nên chủ động tp, và stl để bảo toàn vốn")) == []
+    assert r.process(clock.msg("Soxl đẫm chưa ae")) == []
+    [c] = r.process(clock.msg("Soxl ae nào còn lệnh thig out đi nha"))
+    assert isinstance(c, ClosePosition) and c.ticker == "SOXL"
+
+
+def test_bot_exit_does_not_steal_context(cfg, clock):
+    r = router(cfg)
+    r.process(clock.msg("Long MU entry 606"))
+    r.process(clock.msg("Stl 601"))
+    r.process(clock.bot("⚪ THOÁT | ĐÓNG LONG SKHX @ 762.10\nLãi +1.18%", after=3600))
+    [m] = r.process(clock.msg("Em tp ở 164 50% r", after=3600))
+    assert m.ticker == "MU" and m.partial and m.close_fraction == 0.5
+
+
+def test_management_inside_merge_window_is_not_a_level(cfg, clock):
+    r = router(cfg)
+    r.process(clock.msg("Long MU entry 606"))
+    r.process(clock.msg("Stl 601"))
+    [m] = r.process(clock.msg("Em tp ở 164 50% r"))
+    assert m.partial and m.close_fraction == 0.5
+
+
+def test_stop_symbol_closes(cfg, clock):
+    r = router(cfg)
+    r.process(clock.msg("long scalp nbis stop 2%"))
+    [c] = r.process(clock.msg("Stop nbis ae ạ", after=600))
+    assert isinstance(c, ClosePosition) and c.ticker == "NBIS"
+
+
+def test_followup_without_context_is_skipped(cfg, clock):
+    r = router(cfg)
+    [s] = r.process(clock.msg("stl be"))
+    assert isinstance(s, Skipped)
+
+
+def test_other_members_are_ignored(cfg, clock):
+    r = router(cfg)
+    assert r.process(clock.msg("$CRWV short\n\nsl 50,5", sender=6293889179, name="Vinh")) == []
+    assert r.process(clock.msg("LONG MSTR entry now - 90 STL 89", sender=123, name="someone")) == []
