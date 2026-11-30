@@ -1,0 +1,40 @@
+# systemd unit for the copy-trade bot on a host that also runs a latency-sensitive MM bot.
+#
+# Isolation from the MM bot:
+#   - pinned to CPU 0 (the MM's live bot owns CPU 1; everything else on that host runs on CPU 0)
+#   - low CPU / IO priority and a memory cap, so it can never starve the MM processes
+#   - its own directory, venv, Telegram session, QFEX API key and QFEX subaccount
+#   - its command line (".../copy_trade_bot/.venv/bin/python -m copybot run") matches none of
+#     the MM scripts' pgrep/pkill patterns, and the copy bot never signals other processes
+#   - it only starts once .env and the Telegram login session exist
+[Unit]
+Description=QFEX copy-trade bot (Trunk's Call)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+ConditionPathExists=/home/ubuntu/copy_trade_bot/.env
+ConditionPathExists=/home/ubuntu/copy_trade_bot/data/copybot.session
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/copy_trade_bot
+ExecStart=/home/ubuntu/copy_trade_bot/.venv/bin/python -m copybot run
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=30
+
+CPUAffinity=0
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=400M
+TasksMax=64
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

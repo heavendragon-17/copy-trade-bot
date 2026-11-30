@@ -81,6 +81,15 @@ async def run(cfg: Config) -> None:
     notify = (lambda text: client.send_message("me", text)) if cfg.telegram.notify_saved_messages else None
     trader = Trader(cfg, ex, book, StateStore(cfg.state_file), notify)
 
+    if cfg.live:
+        foreign = sorted(set(await ex.positions()) - set(trader.positions))
+        if foreign:
+            warning = (f"⚠️ QFEX account {cfg.qfex.account_id or 'primary'} holds positions the copy bot did not open: "
+                       f"{', '.join(foreign)}. Is qfex.account_id the copy bot's own subaccount? It will not touch them.")
+            log.warning(warning)
+            if notify:
+                await notify(warning)
+
     mode = "LIVE TRADING" if cfg.live else "DRY RUN (no real orders)"
     log.info("Listening to %s topic %s · %s · tracking %d open bot position(s)",
              cfg.telegram.chat, cfg.telegram.topic_id, mode, len(trader.positions))

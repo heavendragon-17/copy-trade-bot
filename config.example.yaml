@@ -15,23 +15,30 @@ telegram:
 qfex:
   rest_url: https://api.qfex.com
   trade_ws_url: wss://trade.qfex.com   # QFEX's test exchange (UAT) is wss://trade.qfex.io
-  account_id:                          # optional subaccount UUID
+  # UUID of the copy bot's OWN subaccount (qfex.com > Subaccounts). Required for live, so the
+  # copy bot's positions never net with another bot's. Use an API key limited to this subaccount.
+  account_id:
+
+# Position sizes are a % of the subaccount's EQUITY (position value, not margin).
+# 150 = a position worth 1.5x the account, so a 1% move = 1.5% of the account.
+# Leverage (under risk:) only decides how much margin that position ties up.
 
 # Automated "STOCK bot" whale-tracker signals ("🟢 MẠNH | MỞ LONG SOXL @ 60.92 / Vào 2.5% vốn").
 stock_bot:
   enabled: true
   senders: [9298923970, 1442671131, 6293889179]   # STOCK bot, TrunK2510, Vinhdeptraihehe (they forward its signals)
   tiers: [manh, cao, yeu, tham_do]                # strength tiers to copy: MẠNH, CAO, YẾU, THĂM DÒ
-  size_multiplier: 1.0     # margin = signal's "Vào X% vốn" x this, as % of available balance
-  default_size_pct: 1.0
-  stop_loss_pct: 10        # protective stop, % from entry (the bot posts exits but no stop). null = none
-  entry_delay_seconds: 0   # Trunk suggests waiting 5-10 min for off-hours signals (e.g. 300)
+  size_pct: 150              # position value for a full-size signal, % of equity
+  follow_signal_size: true   # scale by the signal's own size: "Vào 2.5% vốn" = 150%, "0.5% (1/4 cỡ)" = 30%
+  full_size_pct: 2.5         # the signal size that counts as full size
+  stop_loss_pct: 3           # protective stop, % from entry (the bot posts exits but no stop). null = none
+  entry_delay_seconds: 0     # Trunk suggests waiting 5-10 min for off-hours signals (e.g. 300)
 
 # TrunK2510's own calls ("LONG MSTR / entry now - 90 / STL dưới 89 / Tp quanh vùng 94").
 manual:
   enabled: true
   senders: [1442671131]    # TrunK2510
-  size_pct: 2.0            # margin as % of available balance per call
+  size_pct: 150            # position value per call, % of equity
   small_size_factor: 0.5   # when he says "vol nhỏ" / "nhẹ"
   merge_window_seconds: 180   # combine "Long MU entry 606" + "Stl 601" + "Tp 1: 612" sent separately
   require_stop_loss: true  # do not trade a call until it has a stop loss
@@ -41,10 +48,11 @@ manual:
   entry_tolerance_pct: 0.3
 
 risk:
-  leverage: 3              # capped at each market's max leverage
+  leverage: 10             # exchange leverage setting (capped per market); 150% size at 10x = 15% margin
   max_open_positions: 5
-  max_margin_pct_per_trade: 5
-  max_total_margin_pct: 30
+  max_size_pct_per_trade: 200    # position value, % of equity
+  max_total_size_pct: 400        # all open positions together, % of equity
+  max_loss_pct_per_trade: 5      # shrink a trade if hitting its stop would lose more than this % of equity
   max_price_deviation_pct: 3   # skip if QFEX price is this far from the signal's price
   slippage_pct: 0.5            # entries/exits are limit-IOC orders this far through the price
   move_sl_to_entry_after_tp1: true

@@ -90,6 +90,7 @@ class QfexExchange:
         self._fill_cost: dict[str, float] = {}
         self._seen_trades: set[str] = set()
         self._coid_to_oid: dict[str, str] = {}
+        self._status: dict[str, str] = {}  # order_id -> last status seen
 
     # -- lifecycle -------------------------------------------------------------
     async def start(self) -> None:
@@ -129,6 +130,22 @@ class QfexExchange:
     async def balance(self) -> float:
         d = await self.account()
         return float(d["balance"]["available_balance"])
+
+    async def equity(self) -> float:
+        """Account value of the traded (sub)account."""
+        try:
+            d = await self._rest("GET", "/user/subaccounts/balance")
+            for acc in d.get("accounts", []):
+                mine = acc.get("account_id") == self.cfg.account_id if self.cfg.account_id else acc.get("is_master")
+                if mine and acc.get("equity") is not None:
+                    return float(acc["equity"])
+        except QfexError as e:  # e.g. a key limited to one subaccount may not list balances
+            log.debug("subaccounts/balance unavailable: %s", e)
+        b = (await self.account())["balance"]
+        return sum(float(b.get(k) or 0) for k in ("available_balance", "position_margin", "order_margin"))
+
+    async def order_status(self, order_id: str) -> str | None:
+        return self._status.get(order_id)
 
     async def positions(self) -> dict[str, float]:
         d = await self.account()
@@ -190,6 +207,8 @@ class QfexExchange:
         if resp:
             if resp.get("client_order_id") and resp.get("order_id"):
                 self._coid_to_oid[resp["client_order_id"]] = resp["order_id"]
+            if resp.get("order_id") and resp.get("status"):
+                self._status[resp["order_id"]] = resp["status"]
             for w in list(self._waiters):
                 w.offer(resp)
             return

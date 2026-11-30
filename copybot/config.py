@@ -30,7 +30,8 @@ class TelegramCfg:
 class QfexCfg:
     rest_url: str = "https://api.qfex.com"
     trade_ws_url: str = "wss://trade.qfex.com"
-    account_id: str | None = None  # subaccount UUID; empty = main account
+    account_id: str | None = None  # the copy bot's own subaccount UUID (required for live)
+    allow_primary_account: bool = False  # live without a subaccount; would share the account with any other bot
     public_key: str | None = None  # from .env
     secret_key: str | None = None
 
@@ -41,9 +42,10 @@ class StockBotCfg:
     # Accept the bot's format from the bot itself and from admins who forward it.
     senders: list[int] = field(default_factory=lambda: [STOCK_BOT_ID, TRUNK_ID, VINH_ID])
     tiers: list[str] = field(default_factory=lambda: ["manh", "cao", "yeu", "tham_do"])
-    size_multiplier: float = 1.0  # 1.0 = use exactly the % the signal says
-    default_size_pct: float = 1.0  # when a signal has no size
-    stop_loss_pct: float | None = 10.0  # protective stop; bot signals have none
+    size_pct: float = 150.0  # position value per full-size signal, % of account equity
+    follow_signal_size: bool = True  # scale by the signal's "Vào X% vốn" relative to full_size_pct
+    full_size_pct: float = 2.5  # what the STOCK bot sizes a full-strength signal at ("1/4 cỡ" ≈ 0.5-0.9)
+    stop_loss_pct: float | None = 3.0  # protective stop; bot signals have none
     entry_delay_seconds: int = 0  # Trunk suggests waiting 5-10 min off-hours
     dedupe_minutes: int = 15
 
@@ -52,7 +54,7 @@ class StockBotCfg:
 class ManualCfg:
     enabled: bool = True
     senders: list[int] = field(default_factory=lambda: [TRUNK_ID])
-    size_pct: float = 2.0  # margin as % of available balance per call
+    size_pct: float = 150.0  # position value per call, % of account equity
     small_size_factor: float = 0.5  # when the caller says "vol nhỏ" / "nhẹ"
     merge_window_seconds: int = 180
     require_stop_loss: bool = True
@@ -66,10 +68,11 @@ class ManualCfg:
 
 @dataclass
 class RiskCfg:
-    leverage: float = 3
+    leverage: float = 10  # exchange leverage setting: only decides the margin a position ties up
     max_open_positions: int = 5
-    max_margin_pct_per_trade: float = 5.0
-    max_total_margin_pct: float = 30.0
+    max_size_pct_per_trade: float = 200.0  # position value, % of equity
+    max_total_size_pct: float = 400.0  # all open positions together, % of equity
+    max_loss_pct_per_trade: float | None = 5.0  # shrink a trade whose stop would lose more than this % of equity
     max_price_deviation_pct: float = 3.0
     slippage_pct: float = 0.5
     move_sl_to_entry_after_tp1: bool = True
@@ -122,6 +125,9 @@ def load(path: str | Path = "config.yaml", env_file: str | Path = ".env") -> Con
     cfg: Config = _build(Config, raw, "")
     if cfg.mode not in ("dry_run", "live"):
         raise ValueError("mode must be 'dry_run' or 'live'")
+    if cfg.live and not cfg.qfex.account_id and not cfg.qfex.allow_primary_account:
+        raise ValueError("Live mode needs qfex.account_id: the UUID of the copy bot's own QFEX subaccount, so its "
+                         "positions never net with another bot's. (Set qfex.allow_primary_account: true to override.)")
     cfg.telegram.api_id = int(os.environ["TG_API_ID"]) if os.environ.get("TG_API_ID") else None
     cfg.telegram.api_hash = os.environ.get("TG_API_HASH") or None
     cfg.qfex.public_key = os.environ.get("QFEX_PUBLIC_KEY") or None

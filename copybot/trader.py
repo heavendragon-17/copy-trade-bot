@@ -17,6 +17,8 @@ log = logging.getLogger(__name__)
 Notify = Callable[[str], Awaitable[object]]
 
 MAX_STOP_DISTANCE = 0.25  # a stop further than 25% from price is assumed to be for another symbol
+# Order statuses meaning "gone without filling" (e.g. cancelled by hand or by another connection).
+DEAD_STATUSES = {"CANCELLED", "CANCELLED_STP", "EXPIRED", "REJECTED"}
 
 
 class Trader:
@@ -180,19 +182,6 @@ class Trader:
             return await self._skip(a, f"stop loss {sl_price} does not fit {info.symbol} at {price} "
                                        f"(wrong side, or more than {MAX_STOP_DISTANCE:.0%} away)")
 
-        # Size: margin = % of available balance, notional = margin x leverage
-        if a.source == "stock_bot":
-            pct = (a.size_pct or self.cfg.stock_bot.default_size_pct) * self.cfg.stock_bot.size_multiplier
-        else:
-            pct = self.cfg.manual.size_pct * (self.cfg.manual.small_size_factor if a.small else 1.0)
-        pct = min(pct, self.cfg.risk.max_margin_pct_per_trade)
-        balance = await self.ex.balance()
-        used = sum(p.margin for p in self.positions.values())
-        margin = balance * pct / 100
-        if used + margin > (balance + used) * self.cfg.risk.max_total_margin_pct / 100:
-            return await self._skip(a, f"would exceed max_total_margin_pct ({self.cfg.risk.max_total_margin_pct}%)")
-        lev = min(self.cfg.risk.leverage, info.max_leverage)
-
         # Market now, or rest a limit order at the caller's entry zone
         use_limit = False
         limit_px = None
@@ -203,11 +192,20 @@ class Trader:
                 use_limit = True
                 limit_px = info.round_price(a.entry_high if is_long else a.entry_low)
         entry_px = limit_px or price
-        qty = info.floor_qty(margin * lev / entry_px)
+
+        # Size: position value as % of account equity. Leverage only decides how much margin it ties up.
+        size_pct = self._size_pct(a)
+        equity = await self.ex.equity()
+        lev = min(self.cfg.risk.leverage, info.max_leverage)
+        stop_dist = abs(entry_px - sl_price) / entry_px if sl_price is not None else (sl_pct / 100 if sl_pct else None)
+        notional, notes = await self._fit_notional(equity * size_pct / 100, equity, lev, stop_dist)
+        qty = info.floor_qty(notional / entry_px)
         if qty < float(info.min_qty):
             return await self._skip(a, f"size {qty} is below the {info.symbol} minimum {info.min_qty} "
-                                       f"({pct:.2f}% of ${balance:,.2f} at {lev:g}x)")
+                                       f"(${notional:,.0f} of ${equity:,.0f} equity{'; ' + '; '.join(notes) if notes else ''})")
         await self._ensure_leverage(info.symbol, lev)
+        size_note = (f"${qty * entry_px:,.0f} = {qty * entry_px / equity * 100:.0f}% of ${equity:,.0f} equity, {lev:g}x"
+                     + (f" ({'; '.join(notes)})" if notes else ""))
 
         pos = Position(symbol=info.symbol, ticker=a.ticker, side=a.side, source=a.source, msg_id=a.msg_id,
                        opened_at=time.time(), margin=qty * entry_px / lev, leverage=lev,
@@ -223,7 +221,7 @@ class Trader:
             self._save()
             return await self._report(
                 f"🕒 LIMIT {a.side.upper()} {info.symbol} {qty:g} @ {limit_px} (market {price}), SL {sl_price or f'{sl_pct}%'}"
-                f", TP {a.take_profits or '-'} · {pct:.2f}% margin, {lev:g}x · {a.source} #{a.msg_id}")
+                f", TP {a.take_profits or '-'} · {size_note} · {a.source} #{a.msg_id}")
 
         fill = await self.ex.ioc(info.symbol, pos.entry_side, qty, self._slipped(info, price, pos.entry_side), reduce_only=False)
         if fill.qty <= 0:
@@ -237,8 +235,42 @@ class Trader:
         self._save()
         await self._sync_orders(pos, place_tps=True)
         await self._report(
-            f"✅ OPEN {a.side.upper()} {info.symbol} {pos.qty:g} @ {pos.entry_price:g} · margin ${pos.margin:,.2f} ({pct:.2f}%), {lev:g}x"
+            f"✅ OPEN {a.side.upper()} {info.symbol} {pos.qty:g} @ {pos.entry_price:g} · {size_note}"
             f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · {a.source} #{a.msg_id}")
+
+    def _size_pct(self, a: OpenPosition) -> float:
+        """Position value per trade, % of equity."""
+        if a.source == "stock_bot":
+            pct = self.cfg.stock_bot.size_pct
+            if self.cfg.stock_bot.follow_signal_size and a.size_pct:
+                pct *= a.size_pct / self.cfg.stock_bot.full_size_pct  # "1/4 cỡ" signals get a quarter
+        else:
+            pct = self.cfg.manual.size_pct * (self.cfg.manual.small_size_factor if a.small else 1.0)
+        return min(pct, self.cfg.risk.max_size_pct_per_trade)
+
+    @staticmethod
+    def _notional(pos: Position) -> float:
+        return (pos.qty if pos.qty > 0 else pos.pending_qty) * pos.entry_price
+
+    async def _fit_notional(self, notional: float, equity: float, lev: float,
+                            stop_dist: float | None) -> tuple[float, list[str]]:
+        """Shrink a wanted position value to the risk caps and the margin available."""
+        r = self.cfg.risk
+        notes: list[str] = []
+        if stop_dist and r.max_loss_pct_per_trade:
+            cap = equity * r.max_loss_pct_per_trade / 100 / stop_dist
+            if notional > cap:
+                notional = cap
+                notes.append(f"cut so the {stop_dist:.1%} stop loses at most {r.max_loss_pct_per_trade:g}%")
+        room = equity * r.max_total_size_pct / 100 - sum(self._notional(p) for p in self.positions.values())
+        if notional > room:
+            notional = max(room, 0.0)
+            notes.append(f"max_total_size_pct {r.max_total_size_pct:g}% reached")
+        by_margin = await self.ex.balance() * 0.9 * lev
+        if notional > by_margin:
+            notional = by_margin
+            notes.append("limited by available margin")
+        return notional, notes
 
     def _apply_sl_pct(self, pos: Position) -> None:
         if pos.sl_price is None and pos.sl_pct:
@@ -307,13 +339,18 @@ class Trader:
         price = await self._price(pos.symbol)
         if not price:
             return
-        add_pct = (a.to_pct - a.from_pct) * self.cfg.stock_bot.size_multiplier
-        total_pct = min(a.to_pct * self.cfg.stock_bot.size_multiplier, self.cfg.risk.max_margin_pct_per_trade)
-        balance = await self.ex.balance()
-        add_margin = min(balance * add_pct / 100, max(0.0, (balance + pos.margin) * total_pct / 100 - pos.margin))
-        qty = info.floor_qty(add_margin * pos.leverage / price)
+        # Scale the position like the signal does (1.7% → 5.0% = ×2.9), within the per-trade cap.
+        equity = await self.ex.equity()
+        current = pos.qty * price
+        target = min(current * a.to_pct / a.from_pct, equity * self.cfg.risk.max_size_pct_per_trade / 100)
+        stop_dist = abs(price - pos.sl_price) / price if pos.sl_price else None
+        add, notes = await self._fit_notional(max(0.0, target - current), equity, pos.leverage, None)
+        if stop_dist and self.cfg.risk.max_loss_pct_per_trade:
+            add = min(add, max(0.0, equity * self.cfg.risk.max_loss_pct_per_trade / 100 / stop_dist - current))
+        qty = info.floor_qty(add / price)
         if qty < float(info.min_qty):
-            return await self._skip(a, "increase too small to trade, or already at max_margin_pct_per_trade")
+            return await self._skip(a, f"increase {a.from_pct}%→{a.to_pct}% too small to trade, or already at the size caps "
+                                       f"{'; '.join(notes)}".rstrip())
         fill = await self.ex.ioc(pos.symbol, pos.entry_side, qty, self._slipped(info, price, pos.entry_side), reduce_only=False)
         if fill.qty <= 0:
             return await self._skip(a, f"add order not filled ({fill.status})")
@@ -470,7 +507,9 @@ class Trader:
                         await self._report(f"✅ FILLED limit {pos.side.upper()} {pos.symbol} {pos.qty:g} @ {pos.entry_price:g}")
                 complete = pos.qty >= pos.pending_qty - info.half_lot
                 expired = pos.pending_expires is not None and now > pos.pending_expires
-                if expired and not complete:
+                if not complete and await self.ex.order_status(pos.pending_id) in DEAD_STATUSES:
+                    expired = True  # cancelled outside the bot: stop waiting for it
+                elif expired and not complete:
                     await self.ex.cancel(pos.symbol, pos.pending_id)
                 if complete or expired:
                     pos.pending_id = None
@@ -485,7 +524,7 @@ class Trader:
                     await self._sync_orders(pos)
                 continue
 
-            if held < pos.qty - info.half_lot:  # the exchange reduced it: a TP or SL triggered
+            if pos.pending_id is None and held < pos.qty - info.half_lot:  # the exchange reduced it: a TP or SL triggered
                 diff = pos.qty - held
                 pos.qty = held
                 pos.closed_qty += diff
@@ -505,6 +544,15 @@ class Trader:
                     if (price > pos.entry_price) if pos.is_long else (price < pos.entry_price):
                         pos.sl_price = pos.entry_price
                 await self._sync_orders(pos)
-            elif pos.sl_price is not None and not pos.sl_id:
-                await self._sync_orders(pos)  # retry a stop that failed to place
+                continue
+
+            # Protective orders cancelled by something other than the bot get placed again.
+            if pos.sl_id and await self.ex.order_status(pos.sl_id) in DEAD_STATUSES:
+                await self._report(f"⚠️ {pos.symbol} stop loss was cancelled outside the bot; placing it again")
+                pos.sl_id = None
+            for tp in pos.tps:
+                if tp.id and await self.ex.order_status(tp.id) in DEAD_STATUSES:
+                    tp.id = await self.ex.place_stop(pos.symbol, pos.exit_side, "TAKE_PROFIT", tp.qty, tp.price)
+            if pos.sl_price is not None and not pos.sl_id:
+                await self._sync_orders(pos)  # (re)place a missing stop
         self._save()

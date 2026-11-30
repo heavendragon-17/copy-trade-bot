@@ -15,8 +15,9 @@ The topic has two kinds of signals, and the bot handles both.
 
 | Message | Bot action |
 |---|---|
-| `🟢 MẠNH \| MỞ LONG SOXL @ 60.92` · `Vào 2.5% vốn` | Opens a long with margin = 2.5% of your available balance (× `size_multiplier`) and a protective stop (`stop_loss_pct`). |
-| `🔴 YẾU 🐋 \| TĂNG SHORT NVDA @ 165.01` · `1.7% → 5.0% vốn` | Adds to the position. |
+| `🟢 MẠNH \| MỞ LONG SOXL @ 60.92` · `Vào 2.5% vốn` | Opens a long worth 150% of the account, with a 3% protective stop (`stop_loss_pct`). |
+| `🔴 YẾU \| MỞ SHORT NVDA @ 164.24` · `Vào 0.5% vốn (1/4 cỡ)` | A weak signal: opens a quarter-size short (30% of the account) when `follow_signal_size` is on. |
+| `🔴 YẾU 🐋 \| TĂNG SHORT NVDA @ 165.01` · `1.7% → 5.0% vốn` | Grows the position by the same ratio, up to `max_size_pct_per_trade`. |
 | `⚪ THOÁT \| ĐÓNG LONG SOXL @ 65.06` | Closes the position. |
 
 Reposts by Trunk or Vinh are ignored as duplicates. The `↗ HIP-3 · Tăng short…` whale alerts are not signals and are ignored.
@@ -44,11 +45,30 @@ It also follows his trade-management messages. Most of them don't name a symbol,
 
 Only these Telegram user IDs are trusted: STOCK bot `9298923970` and TrunK2510 `1442671131`. Admin Vinhdeptraihehe `6293889179` is also trusted, but only for forwarded STOCK bot signals. Messages from everyone else in the group are ignored.
 
+### Position size
+
+Sizes are a **% of the subaccount's equity, as position value** (not margin). The default is
+150%: a $1,000 account opens a $1,500 position, so a 1% move is $15. Leverage (`risk.leverage`,
+default 10x, capped per market) only decides how much margin that position ties up: 150% at 10x
+uses 15% of the account as margin.
+
+| Signal | Size |
+|---|---|
+| Trunk's call | `manual.size_pct` (150%), halved when he says "vol nhỏ" / "nhẹ" |
+| STOCK bot, full size ("Vào 2.5% vốn") | `stock_bot.size_pct` (150%) |
+| STOCK bot, weak ("Vào 0.5% vốn (1/4 cỡ)") | scaled by its own size: 0.5 / 2.5 × 150% = 30% (`follow_signal_size: false` = always 150%) |
+
+A trade is then shrunk if needed, never grown:
+- `max_size_pct_per_trade` (200%) per position, and `max_total_size_pct` (400%) for all open positions together.
+- `max_loss_pct_per_trade` (5%): if hitting the stop would lose more than 5% of the account, the size is cut until it wouldn't. At 150%, that only happens for stops wider than 3.3%.
+- Available margin in the subaccount.
+
 ### Safety checks before every entry
 
 - The QFEX price must be within `max_price_deviation_pct` (3%) of the signal's price. This catches stale signals and symbols that don't match. For example, calls quote SNDK at ~840 while QFEX's SNDK-USD trades at ~87, so those calls are skipped.
 - Stop loss and take profit are real orders on QFEX, so they still work if the bot is offline.
-- Further limits: `max_open_positions`, `max_margin_pct_per_trade`, `max_total_margin_pct`, and leverage capped at each market's maximum.
+- At most `max_open_positions` (5) at once.
+- If a stop or take-profit order is cancelled by something other than the bot (by hand, or a cancel-on-disconnect), the bot places it again.
 - Entries and exits are limit-IOC orders priced `slippage_pct` through the market, never unbounded market orders.
 - Unmatched limit entries are cancelled after `limit_order_ttl_minutes`.
 - Messages older than 2 minutes are ignored, for example after a reconnect.
@@ -100,8 +120,35 @@ Run the tests:
 ## Going live
 
 1. Run in dry-run for several days and read the Saved Messages reports.
-2. Set `mode: live` in `config.yaml` and start with small sizes (e.g. `size_multiplier: 0.25`, `manual.size_pct: 0.5`).
-3. Don't trade the same symbols by hand on the same QFEX account (or subaccount). The bot reconciles its positions against the account and would misread your manual trades. Using a dedicated subaccount (`qfex.account_id`) avoids this.
+2. Create a QFEX **subaccount** for the copy bot, transfer funds to it, and create an API key whose account access is **only that subaccount**. Put its UUID in `qfex.account_id`. Live mode refuses to start without it, so the copy bot can never trade on, or net against, another bot's account.
+3. Set `mode: live` in `config.yaml`. Consider starting smaller than 150% (e.g. `size_pct: 50`) for the first days.
+4. Don't trade by hand in that subaccount. The bot reconciles its positions against the account and would misread your trades. At startup it warns if the account holds positions it didn't open.
+
+## Running on the EC2 host next to the MM bot
+
+The bot is set up to run beside the market-making bot without disturbing it:
+
+- **Separate QFEX subaccount and API key**, so positions, margin and orders never mix.
+- **Pinned to CPU 0 at low priority** (`Nice=10`, `CPUWeight=20`, `IOWeight=20`) with a 400 MB memory cap. The MM's live bot keeps CPU 1 to itself.
+- **Its own directory, venv and systemd service** (`~/copy_trade_bot`, `copybot.service`). Its command line matches none of the MM scripts' `pgrep`/`pkill` patterns, and it never signals other processes.
+- It never sets cancel-on-disconnect, and it never cancels orders it didn't place.
+
+Two QFEX interactions remain because both bots belong to the same QFEX user:
+- **Rate limits are per user** (12,000 weight per 60 s, shared by all keys and connections). The copy bot sends a handful of messages per trade and polls REST every 20 s only while it holds positions, so its share is negligible.
+- **Shared order book.** In the symbols both bots trade, a copy-bot entry can fill against one of the MM's resting quotes. QFEX's self-trade prevention ("the passive order will be canceled") covers orders from the same trader; you've said it doesn't apply across subaccounts.
+
+Install or update (on the host, in `~/copy_trade_bot`):
+
+```bash
+bash deploy/install.sh
+```
+
+Then, once:
+1. Fill in `~/copy_trade_bot/.env` and `config.yaml` (`qfex.account_id`).
+2. Log in to Telegram: `cd ~/copy_trade_bot && .venv/bin/python -m copybot check`. This asks for your phone number and login code, and saves the session in `data/`.
+3. `sudo systemctl start copybot`. It also starts on boot. Logs: `journalctl -u copybot -f` or `~/copy_trade_bot/logs/copybot.log`.
+
+Stop it with `sudo systemctl stop copybot`. Positions keep their stop-loss and take-profit orders on QFEX while it's stopped.
 
 ## Known limits — read before going live
 

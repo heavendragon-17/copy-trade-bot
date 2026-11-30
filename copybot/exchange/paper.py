@@ -61,6 +61,13 @@ class PaperExchange:
             upnl += p["qty"] * (px - p["avg"])
         return self.cash + min(upnl, 0.0) - used
 
+    async def equity(self) -> float:
+        prices = await self.last_prices()
+        return self.cash + sum(p["qty"] * (prices.get(s, p["avg"]) - p["avg"]) for s, p in self.pos.items())
+
+    async def order_status(self, order_id: str) -> str | None:
+        return None  # nothing outside the bot touches paper orders
+
     async def positions(self) -> dict[str, float]:
         return {s: p["qty"] for s, p in self.pos.items() if p["qty"]}
 

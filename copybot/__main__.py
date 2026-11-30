@@ -83,7 +83,9 @@ async def cmd_check(cfg: config_mod.Config) -> None:
         ex = QfexExchange(cfg.qfex, public)
         acct = await ex.account()
         bal = acct.get("balance", {})
-        print(f"QFEX REST auth OK: available balance {bal.get('available_balance')}, {len(acct.get('positions', []))} position(s)")
+        held = [p["symbol"] for p in acct.get("positions", []) if float(p.get("position") or 0)]
+        print(f"QFEX REST auth OK on account {cfg.qfex.account_id or 'PRIMARY (no qfex.account_id set)'}: "
+              f"equity {await ex.equity():,.2f}, available {bal.get('available_balance')}, open positions: {held or 'none'}")
         await ex.start()
         print("QFEX trade websocket auth OK")
         await ex.close()
