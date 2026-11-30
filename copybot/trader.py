@@ -295,7 +295,52 @@ class Trader:
         if pos.qty <= 0:
             await self._cleanup(pos)
             return await self._report(f"❌ Cancelled unfilled {pos.symbol} entry ({a.note or a.source} #{a.msg_id})")
+        if not await self._refresh_from_exchange(pos, f"before {a.note or 'the close signal'} #{a.msg_id}; nothing left to close"):
+            return
         await self._reduce(pos, pos.qty, f"{a.note or 'close'} #{a.msg_id}")
+
+    async def _refresh_from_exchange(self, pos: Position, context: str) -> bool:
+        """Bring pos.qty in line with what is actually open on QFEX before acting on it.
+
+        A stop or take-profit may have filled since the last poll; acting on the stale size would
+        send a close bigger than the position (which QFEX may reject) or over-count partials.
+        Returns False when nothing is left (the position is then cleaned up).
+        """
+        if pos.qty <= 0:
+            return True  # unfilled limit entry: nothing on the exchange to compare with yet
+        try:
+            held = abs((await self.ex.positions()).get(pos.symbol, 0.0))
+        except Exception:  # noqa: BLE001 - fall back to the last known size; closes are reduce-only anyway
+            log.warning("Could not read QFEX positions; using the last known size of %s", pos.symbol, exc_info=True)
+            return True
+        return await self._apply_exchange_size(pos, held, context)
+
+    async def _apply_exchange_size(self, pos: Position, held: float, context: str = "") -> bool:
+        """Record that QFEX holds less than the bot thought (a stop or take-profit filled)."""
+        info = self.book.by_symbol[pos.symbol]
+        if held >= pos.qty - info.half_lot:
+            return True
+        diff = pos.qty - held
+        pos.qty = held
+        pos.closed_qty += diff
+        suffix = f" · {context}" if context else ""
+        if held <= info.half_lot:
+            await self._report(f"🏁 {pos.symbol} position already closed on QFEX (stop loss / take-profit hit){suffix}")
+            await self._cleanup(pos)  # cancels any stop / take-profit orders left over
+            return False
+        # Take-profits fill in order: drop the ones this reduction used up.
+        consumed = diff
+        for tp in sorted(pos.tps, key=lambda t: t.idx):
+            if tp.qty <= consumed + info.half_lot:
+                consumed -= tp.qty
+                pos.tps.remove(tp)
+        await self._report(f"💰 {pos.symbol} take-profit filled {diff:g} on QFEX; {held:g} left{suffix}")
+        if self.cfg.risk.move_sl_to_entry_after_tp1:
+            price = await self._price(pos.symbol) or 0
+            if (price > pos.entry_price) if pos.is_long else (price < pos.entry_price):
+                pos.sl_price = pos.entry_price
+        await self._sync_orders(pos)
+        return True
 
     async def _reduce(self, pos: Position, qty: float, reason: str) -> None:
         info = self.book.by_symbol[pos.symbol]
@@ -307,7 +352,7 @@ class Trader:
         price = await self._price(pos.symbol) or pos.entry_price
         fill = await self.ex.ioc(pos.symbol, pos.exit_side, qty, self._slipped(info, price, pos.exit_side), reduce_only=True)
         if fill.qty <= 0:
-            return await self._report(f"⚠️ Could not close {qty:g} {pos.symbol} ({fill.status}); will keep trying on the next signal")
+            return await self._report(f"⚠️ Could not close {qty:g} {pos.symbol} ({fill.status}); it is still open, check qfex.com")
         pnl = (fill.avg_price - pos.entry_price) * fill.qty * (1 if pos.is_long else -1)
         pos.qty = max(0.0, pos.qty - fill.qty)
         pos.closed_qty += fill.qty
@@ -336,6 +381,8 @@ class Trader:
         pos = self._position_for(a.ticker)
         if not pos or pos.side != a.side or pos.qty <= 0:
             return await self._skip(a, f"resize {a.from_pct}%→{a.to_pct}% but the bot holds no {a.side} {a.ticker}")
+        if not await self._refresh_from_exchange(pos, f"before STOCK bot resize #{a.msg_id}"):
+            return
         info = self.book.by_symbol[pos.symbol]
         if a.to_pct < a.from_pct:
             frac = 1 - a.to_pct / a.from_pct
@@ -371,6 +418,8 @@ class Trader:
         pos = await self._pick_position(a)
         if not pos:
             return log.info("#%s follow-up for %s: no bot position, nothing to do", a.msg_id, a.ticker)
+        if not await self._refresh_from_exchange(pos, f"before caller follow-up #{a.msg_id}"):
+            return
         price = await self._price(pos.symbol) or pos.entry_price
         filled = pos.qty > 0
 
@@ -528,26 +577,8 @@ class Trader:
                     await self._sync_orders(pos)
                 continue
 
-            if pos.pending_id is None and held < pos.qty - info.half_lot:  # the exchange reduced it: a TP or SL triggered
-                diff = pos.qty - held
-                pos.qty = held
-                pos.closed_qty += diff
-                if held <= info.half_lot:
-                    await self._report(f"🏁 {pos.symbol} position closed on QFEX (stop loss / take-profit hit)")
-                    await self._cleanup(pos)  # cancels any stop / take-profit orders left over
-                    continue
-                # Take-profits fill in order: drop the ones this reduction used up.
-                consumed = diff
-                for tp in sorted(pos.tps, key=lambda t: t.idx):
-                    if tp.qty <= consumed + info.half_lot:
-                        consumed -= tp.qty
-                        pos.tps.remove(tp)
-                await self._report(f"💰 {pos.symbol} take-profit filled {diff:g}; {held:g} left")
-                if self.cfg.risk.move_sl_to_entry_after_tp1:
-                    price = await self._price(pos.symbol) or 0
-                    if (price > pos.entry_price) if pos.is_long else (price < pos.entry_price):
-                        pos.sl_price = pos.entry_price
-                await self._sync_orders(pos)
+            if held < pos.qty - info.half_lot:  # the exchange reduced it: a TP or SL triggered
+                await self._apply_exchange_size(pos, held)
                 continue
 
             # Protective orders cancelled by something other than the bot get placed again.
