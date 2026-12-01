@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
@@ -34,10 +34,14 @@ class Position:
     sl_qty: float = 0.0
     tp_prices: list[float] = field(default_factory=list)
     tps: list[TpOrder] = field(default_factory=list)
-    pending_id: str | None = None  # resting limit entry
-    pending_price: float | None = None
+    pending_price: float | None = None  # limit-zone call: enter at market once the price gets here
     pending_qty: float = 0.0
     pending_expires: float | None = None
+
+    @property
+    def waiting(self) -> bool:
+        """A limit-zone call the bot is watching; nothing is on QFEX yet."""
+        return self.pending_price is not None and self.qty <= 0
 
     @property
     def is_long(self) -> bool:
@@ -60,8 +64,10 @@ class StateStore:
         if not self.path or not self.path.exists():
             return {}
         raw = json.loads(self.path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(Position)}
         out = {}
         for sym, d in raw.get("positions", {}).items():
+            d = {k: v for k, v in d.items() if k in known}  # tolerate fields from older versions
             d["tps"] = [TpOrder(**t) for t in d.get("tps", [])]
             out[sym] = Position(**d)
         return out

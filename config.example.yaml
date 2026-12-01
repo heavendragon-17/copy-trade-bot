@@ -27,12 +27,13 @@ qfex:
 stock_bot:
   enabled: true
   senders: [9298923970, 1442671131, 6293889179]   # STOCK bot, TrunK2510, Vinhdeptraihehe (they forward its signals)
-  tiers: [manh, cao, yeu, tham_do]                # strength tiers to copy: MẠNH, CAO, YẾU, THĂM DÒ
-  size_pct: 300              # position value per signal, % of equity
-  strong_size_pct: 400       # for strong signals (strong_tiers)
-  strong_tiers: [manh, cao]  # MẠNH, CAO
-  follow_signal_size: true   # scale other tiers by their own size: "0.5% (1/4 cỡ)" = 0.5/2.5 x 300% = 60%
-  full_size_pct: 2.5         # the signal size that counts as full size
+  tier_size_pct:             # position value per strength tier, % of equity. 0 = don't copy that tier
+    manh: 400                # 🟢 MẠNH
+    cao: 400                 # 🟢 CAO
+    tb: 200                  # 🟡 TB
+    yeu: 100                 # 🔴 YẾU
+    tham_do: 50              # 🟠 THĂM DÒ (Trunk: probe trades are scalps he doesn't recommend)
+  size_pct: 100              # a tier label not listed above (one the STOCK bot starts using later)
   stop_loss_pct: 3           # protective stop, % from entry (the bot posts exits but no stop). null = none
   entry_delay_seconds: 0     # Trunk suggests waiting 5-10 min for off-hours signals (e.g. 300)
 
@@ -46,7 +47,8 @@ manual:
   require_stop_loss: true  # do not trade a call until it has a stop loss
   follow_management: true  # obey "stl be", "tp 1/3", "tp 50% r", "full tp", "out đi", "stop nbis"
   tp1_close_fraction: 0.5
-  limit_order_ttl_minutes: 240
+  limit_order_ttl_minutes: 240  # limit-zone calls: how long to wait for the price to reach the zone
+  zone_check_seconds: 3         # how often to check the price while waiting (entry is a market order)
   entry_tolerance_pct: 0.3
 
 risk:
@@ -56,8 +58,8 @@ risk:
   max_total_size_pct: 1200       # all open positions together, % of equity (margin limits it to ~900% at 10x)
   max_loss_pct_per_trade: 12     # shrink a trade if hitting its stop would lose more than this % of equity
   max_price_deviation_pct: 3   # skip if QFEX price is this far from the signal's price
-  slippage_pct: 0.5            # entries/exits are limit-IOC orders this far through the price
   move_sl_to_entry_after_tp1: true
+# Entries and exits are market orders. Stop-loss / take-profit orders on QFEX also execute at market.
 
 # Signal ticker -> QFEX symbol where the names differ. Others map to TICKER-USD.
 # Set a ticker to null to never trade it.

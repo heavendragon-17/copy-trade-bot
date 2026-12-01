@@ -34,7 +34,9 @@ _HEADER = re.compile(
 )
 _SIZE_OPEN = re.compile(rf"(?:Vào|Size)\s+(?P<pct>{NUM})\s*%")
 _SIZE_CHANGE = re.compile(rf"(?P<a>{NUM})\s*%\s*→\s*(?P<b>{NUM})\s*%")
-_TIERS = ("tham do", "manh", "yeu", "cao")
+# Strength labels before the "|", normalized: MẠNH, CAO, TB (trung bình), YẾU, THĂM DÒ.
+_TIER = re.compile(r"\b(tham do|trung binh|manh|cao|tb|yeu)\b")
+_TIER_SLUG = {"tham do": "tham_do", "trung binh": "tb"}
 _ACTIONS = {"MỞ": "open", "ĐÓNG": "close", "TĂNG": "increase", "GIẢM": "decrease"}
 
 
@@ -62,7 +64,12 @@ def parse(text: str) -> BotSignal | None:
     if price is None:
         return None
     tier_text = normalize(m["tier"])
-    tier = next((t.replace(" ", "_") for t in _TIERS if t in tier_text), None)
+    known = _TIER.search(tier_text)
+    if known:
+        tier = _TIER_SLUG.get(known[1], known[1])
+    else:  # a label the bot has not used before: keep its first word(s) so it shows in reports
+        word = re.search(r"[a-z]+(?: [a-z]+)?", tier_text.split("·")[0])
+        tier = word[0].replace(" ", "_") if word else None
     sig = BotSignal(
         action=_ACTIONS[m["action"]],
         side=m["side"].lower(),

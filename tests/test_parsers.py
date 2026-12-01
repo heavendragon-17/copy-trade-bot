@@ -41,12 +41,21 @@ def test_bot_close_and_increase():
     assert (i.action, i.from_pct, i.to_pct) == ("increase", 1.7, 5.0)
 
 
+def test_tiers_including_tb_and_unknown():
+    tier = lambda text: stock_bot.parse(text).tier
+    assert tier("🟡 TB 🐋 ⭐ · 🏔️ SWING DÀI (~4d) | MỞ LONG MRNA @ 242.39\nSize 0.5% (1/4)") == "tb"
+    assert tier("🟡 TRUNG BÌNH | MỞ LONG MRNA @ 242.39\nSize 0.5%") == "tb"
+    assert tier("🟠 THĂM DÒ ⭐ · ⚡ INTRADAY (~20h) | MỞ SHORT ANT @ 102.35\nSize 0.8% (1/4)") == "tham_do"
+    assert tier("🟢 CAO 🐋 ⭐ · 🌊 SWING (~1.4d) | MỞ LONG ANT @ 83.51\nSize 2.3%") == "cao"
+    assert tier("🟣 SIÊU · ⚡ INTRADAY (~20h) | MỞ LONG NVDA @ 164.0\nSize 1%") == "sieu"
+
+
 def test_whale_alert_is_not_a_signal():
     assert stock_bot.parse("↗ HIP-3 · Tăng short XYZ100 12.0% → 16.9% vốn @ 27,566\n0xe653…e6d2 bán $129k") is None
 
 
 def test_bot_duplicates_and_tiers(cfg, clock):
-    cfg.stock_bot.tiers = ["manh", "cao"]
+    cfg.stock_bot.tier_size_pct["yeu"] = 0
     r = router(cfg)
     text = "🟢 MẠNH | MỞ LONG SOXL @ 60.92\nVào 2.5% vốn"
     assert isinstance(r.process(clock.bot(text))[0], OpenPosition)

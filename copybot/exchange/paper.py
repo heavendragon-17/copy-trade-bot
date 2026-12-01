@@ -16,9 +16,7 @@ class PaperExchange:
         self.cash = start_balance  # deposit + realised pnl
         self.pos: dict[str, dict] = {}  # symbol -> {"qty": signed, "avg": price, "lev": x}
         self.leverage: dict[str, float] = {}
-        self.limits: dict[str, dict] = {}  # order_id -> order
         self.stops: dict[str, dict] = {}  # stop_id -> order
-        self.filled: dict[str, float] = {}
         self._prices: dict[str, float] = {}
         self._prices_at = 0.0
         self._load()
@@ -28,15 +26,13 @@ class PaperExchange:
         if self.state_file and self.state_file.exists():
             d = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.cash, self.pos = d["cash"], d["pos"]
-            self.limits, self.stops = d.get("limits", {}), d.get("stops", {})
-            self.filled, self.leverage = d.get("filled", {}), d.get("leverage", {})
+            self.stops, self.leverage = d.get("stops", {}), d.get("leverage", {})
 
     def _save(self) -> None:
         if self.state_file:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             self.state_file.write_text(json.dumps({
-                "cash": self.cash, "pos": self.pos, "limits": self.limits, "stops": self.stops,
-                "filled": self.filled, "leverage": self.leverage,
+                "cash": self.cash, "pos": self.pos, "stops": self.stops, "leverage": self.leverage,
             }, indent=1), encoding="utf-8")
 
     # -- Exchange interface ----------------------------------------------------
@@ -74,32 +70,16 @@ class PaperExchange:
     async def set_leverage(self, symbol: str, leverage: float) -> None:
         self.leverage[symbol] = leverage
 
-    async def ioc(self, symbol: str, side: str, qty: float, limit_price: float, reduce_only: bool) -> Fill:
+    async def market(self, symbol: str, side: str, qty: float, reduce_only: bool, ref_price: float) -> Fill:
         px = (await self.last_prices()).get(symbol)
         if px is None:
             return Fill(0, 0, "NO_PRICE")
-        if (side == "BUY" and px > limit_price) or (side == "SELL" and px < limit_price):
-            return Fill(0, 0, "IOC_CANCELLED")
         if reduce_only and qty > abs(self.pos.get(symbol, {}).get("qty", 0.0)) + 1e-9:
             # Be as strict as an exchange may be: reject a reduce-only order bigger than the position.
             return Fill(0, 0, "REJECTED_REDUCE_ONLY")
         filled = self._execute(symbol, side, qty, px, reduce_only)
         self._save()
         return Fill(filled, px, "FILLED" if filled else "REJECTED")
-
-    async def place_limit(self, symbol: str, side: str, qty: float, price: float) -> str | None:
-        oid = f"paper-{uuid.uuid4().hex[:12]}"
-        self.limits[oid] = {"symbol": symbol, "side": side, "qty": qty, "price": price}
-        self.filled[oid] = 0.0
-        self._save()
-        return oid
-
-    async def limit_filled(self, symbol: str, order_id: str) -> float:
-        return self.filled.get(order_id, 0.0)
-
-    async def cancel(self, symbol: str, order_id: str) -> bool:
-        self._save()
-        return self.limits.pop(order_id, None) is not None
 
     async def place_stop(self, symbol: str, side: str, kind: str, qty: float, trigger: float) -> str | None:
         sid = f"paper-stop-{uuid.uuid4().hex[:12]}"
@@ -120,15 +100,6 @@ class PaperExchange:
 
     async def tick(self) -> None:
         prices = await self.last_prices()
-        for oid, o in list(self.limits.items()):
-            px = prices.get(o["symbol"])
-            if px is None:
-                continue
-            if (o["side"] == "BUY" and px <= o["price"]) or (o["side"] == "SELL" and px >= o["price"]):
-                left = o["qty"] - self.filled[oid]
-                self._execute(o["symbol"], o["side"], left, o["price"], False)
-                self.filled[oid] += left
-                del self.limits[oid]
         for sid, s in list(self.stops.items()):
             px = prices.get(s["symbol"])
             if px is None:

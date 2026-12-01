@@ -44,7 +44,7 @@ def test_signature_matches_documented_scheme(monkeypatch):
     assert sig == hmac.new(b"secret", b"abc123:1760545414", hashlib.sha256).hexdigest()
 
 
-async def test_ioc_collects_fills():
+async def test_market_order_collects_fills():
     def responder(msg):
         p = msg["params"]
         base = {"order_id": "o1", "client_order_id": p["client_order_id"], "symbol": p["symbol"], "quantity": p["quantity"]}
@@ -57,25 +57,27 @@ async def test_ioc_collects_fills():
         ]
 
     ex, ws = make(responder)
-    fill = await ex.ioc("AAPL-USD", "BUY", 1.0, 102.0, reduce_only=False)
+    fill = await ex.market("AAPL-USD", "BUY", 1.0, reduce_only=False, ref_price=100.0)
     sent = ws.sent[0]
     assert sent["type"] == "add_order"
-    assert sent["params"]["order_type"] == "LIMIT" and sent["params"]["order_time_in_force"] == "IOC"
+    p = sent["params"]
+    assert (p["order_type"], p["order_time_in_force"], p["price"], p["reduce_only"]) == ("MARKET", "IOC", 0, False)
     assert fill.qty == pytest.approx(1.0)
     assert fill.avg_price == pytest.approx(100.4)
     assert fill.status == "FILLED"
     await ex.http.aclose()
 
 
-async def test_ioc_partial_from_quantity_remaining():
+async def test_market_partial_from_quantity_remaining():
     def responder(msg):
         p = msg["params"]
         return [{"order_response": {"order_id": "o2", "client_order_id": p["client_order_id"], "status": "IOC_CANCELLED",
                                     "quantity": 2.0, "quantity_remaining": 1.5}}]
 
     ex, _ = make(responder)
-    fill = await ex.ioc("AAPL-USD", "SELL", 2.0, 99.0, reduce_only=True)
+    fill = await ex.market("AAPL-USD", "SELL", 2.0, reduce_only=True, ref_price=99.0)
     assert fill.qty == pytest.approx(0.5) and fill.status == "IOC_CANCELLED"
+    assert fill.avg_price == 99.0  # no fill messages: falls back to the pre-trade price
     await ex.http.aclose()
 
 
@@ -109,6 +111,6 @@ async def test_error_response_fails_only_the_matching_request():
 
     ex, _ = make(responder)
     assert await ex.place_stop("NVDA-USD", "SELL", "STOP_LOSS", 1.0, 140.0) is None
-    fill = await ex.ioc("NVDA-USD", "BUY", 1.0, 150.0, reduce_only=False)
+    fill = await ex.market("NVDA-USD", "BUY", 1.0, reduce_only=False, ref_price=150.0)
     assert fill.qty == 0 and fill.status.startswith("ERROR")
     await ex.http.aclose()

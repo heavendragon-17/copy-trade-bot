@@ -252,10 +252,11 @@ class QfexExchange:
             self._waiters.remove(w)
 
     # -- orders ----------------------------------------------------------------
-    async def ioc(self, symbol: str, side: str, qty: float, limit_price: float, reduce_only: bool) -> Fill:
+    async def market(self, symbol: str, side: str, qty: float, reduce_only: bool, ref_price: float) -> Fill:
+        """Market order. QFEX requires IOC/FOK and price 0 for MARKET; IOC keeps a partial fill."""
         coid = str(uuid.uuid4())
-        params = {"symbol": symbol, "side": side, "order_type": "LIMIT", "order_time_in_force": "IOC",
-                  "quantity": qty, "price": limit_price, "reduce_only": reduce_only, "client_order_id": coid}
+        params = {"symbol": symbol, "side": side, "order_type": "MARKET", "order_time_in_force": "IOC",
+                  "quantity": qty, "price": 0, "reduce_only": reduce_only, "client_order_id": coid}
         resp = await self._request({"type": "add_order", "params": params},
                                    match=lambda r: r.get("client_order_id") == coid,
                                    final=lambda r: r.get("status") not in _LIVE_STATUSES)
@@ -266,28 +267,11 @@ class QfexExchange:
         if resp and status in _FILL_STATUSES:
             remaining = float(resp.get("quantity_remaining") or 0)
             filled = max(filled, float(resp.get("quantity") or qty) - remaining)
-        avg = self._fill_cost[oid] / self.filled[oid] if self.filled.get(oid) else limit_price
+        if self.filled.get(oid):
+            avg = self._fill_cost[oid] / self.filled[oid]
+        else:  # no fill messages seen: fall back to the price QFEX echoed, else the pre-trade price
+            avg = float((resp or {}).get("price") or 0) or ref_price
         return Fill(filled, avg, status)
-
-    async def place_limit(self, symbol: str, side: str, qty: float, price: float) -> str | None:
-        coid = str(uuid.uuid4())
-        params = {"symbol": symbol, "side": side, "order_type": "LIMIT", "order_time_in_force": "GTC",
-                  "quantity": qty, "price": price, "reduce_only": False, "client_order_id": coid}
-        resp = await self._request({"type": "add_order", "params": params},
-                                   match=lambda r: r.get("client_order_id") == coid, final=lambda r: True)
-        if resp and resp.get("status") in ("ACK", "PARTIALLY_FILLED", "FILLED"):
-            return resp.get("order_id")
-        log.warning("Limit order on %s not accepted: %s", symbol, resp)
-        return None
-
-    async def limit_filled(self, symbol: str, order_id: str) -> float:
-        return self.filled.get(order_id, 0.0)
-
-    async def cancel(self, symbol: str, order_id: str) -> bool:
-        resp = await self._request(
-            {"type": "cancel_order", "params": {"order_id": order_id, "symbol": symbol, "cancel_order_id_type": "order_id"}},
-            match=lambda r: r.get("order_id") == order_id, final=lambda r: True)
-        return bool(resp and resp.get("status") == "CANCELLED")
 
     async def place_stop(self, symbol: str, side: str, kind: str, qty: float, trigger: float) -> str | None:
         coid = str(uuid.uuid4())

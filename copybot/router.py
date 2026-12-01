@@ -47,8 +47,8 @@ class Router:
 
         src = "stock_bot"
         if sig.action == "open":
-            if sig.tier and sig.tier not in self.cfg.stock_bot.tiers:
-                return [Skipped(msg.id, f"STOCK bot tier '{sig.tier}' is not enabled")]
+            if not self.cfg.stock_bot.tier_size_pct.get(sig.tier or "", self.cfg.stock_bot.size_pct):
+                return [Skipped(msg.id, f"STOCK bot tier '{sig.tier}' is set to 0 (not copied)")]
             return [OpenPosition(src, sig.ticker, sig.side, msg.id, ref_price=sig.price,
                                  size_pct=sig.size_pct, tier=sig.tier)]
         if sig.action == "close":

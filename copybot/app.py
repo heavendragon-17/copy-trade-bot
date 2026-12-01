@@ -122,10 +122,18 @@ async def run(cfg: Config) -> None:
                 except Exception:  # noqa: BLE001
                     log.warning("Refdata refresh failed", exc_info=True)
 
-    task = asyncio.create_task(housekeeping())
+    async def watch_zones() -> None:
+        # Limit-zone calls are entered at market once the price gets there. This only
+        # queries QFEX while such a call is waiting.
+        while True:
+            await asyncio.sleep(cfg.manual.zone_check_seconds)
+            await trader.check_triggers()
+
+    tasks = [asyncio.create_task(housekeeping()), asyncio.create_task(watch_zones())]
     try:
         await client.run_until_disconnected()
     finally:
-        task.cancel()
+        for task in tasks:
+            task.cancel()
         await ex.close()
         await public.close()

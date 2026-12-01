@@ -41,12 +41,11 @@ class StockBotCfg:
     enabled: bool = True
     # Accept the bot's format from the bot itself and from admins who forward it.
     senders: list[int] = field(default_factory=lambda: [STOCK_BOT_ID, TRUNK_ID, VINH_ID])
-    tiers: list[str] = field(default_factory=lambda: ["manh", "cao", "yeu", "tham_do"])
-    size_pct: float = 300.0  # position value per signal, % of account equity
-    strong_size_pct: float = 400.0  # for signals in strong_tiers
-    strong_tiers: list[str] = field(default_factory=lambda: ["manh", "cao"])  # MẠNH, CAO
-    follow_signal_size: bool = True  # scale other tiers down by "Vào X% vốn" / full_size_pct ("1/4 cỡ" -> ~1/4)
-    full_size_pct: float = 2.5  # what the STOCK bot sizes a full-strength signal at ("1/4 cỡ" ≈ 0.5-0.9)
+    # Position value per strength tier, % of account equity. 0 = don't copy that tier.
+    tier_size_pct: dict[str, float] = field(default_factory=lambda: {
+        "manh": 400.0, "cao": 400.0, "tb": 200.0, "yeu": 100.0, "tham_do": 50.0,
+    })
+    size_pct: float = 100.0  # a tier label not listed above (one the bot starts using later)
     stop_loss_pct: float | None = 3.0  # protective stop; bot signals have none
     entry_delay_seconds: int = 0  # Trunk suggests waiting 5-10 min off-hours
     dedupe_minutes: int = 15
@@ -63,7 +62,8 @@ class ManualCfg:
     default_stop_loss_pct: float | None = None  # only used if require_stop_loss is false
     follow_management: bool = True
     tp1_close_fraction: float = 0.5
-    limit_order_ttl_minutes: int = 240
+    limit_order_ttl_minutes: int = 240  # how long to wait for the price to reach a limit-zone call
+    zone_check_seconds: int = 3  # how often to check the price while waiting for a zone
     entry_tolerance_pct: float = 0.3  # how far past the entry zone still counts as "at entry"
     context_ttl_hours: float = 24
 
@@ -76,7 +76,6 @@ class RiskCfg:
     max_total_size_pct: float = 1200.0  # all open positions together, % of equity
     max_loss_pct_per_trade: float | None = 12.0  # shrink a trade whose stop would lose more than this % of equity
     max_price_deviation_pct: float = 3.0
-    slippage_pct: float = 0.5
     move_sl_to_entry_after_tp1: bool = True
 
 
@@ -115,6 +114,8 @@ def _build(cls: type, data: dict[str, Any] | None, path: str) -> Any:
             kwargs[name] = _build(type(default), value, f"{path}.{name}".strip("."))
         elif name == "symbols" and isinstance(value, dict):
             kwargs[name] = {**default, **{str(k).upper(): v for k, v in value.items()}}
+        elif isinstance(default, dict) and isinstance(value, dict):
+            kwargs[name] = {**default, **{str(k).lower(): v for k, v in value.items()}}
         else:
             kwargs[name] = value
     return cls(**kwargs)

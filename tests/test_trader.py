@@ -114,16 +114,24 @@ async def test_cumulative_partials_do_not_double_close(cfg, clock):
     assert pos.sl_price == pos.entry_price
 
 
-async def test_limit_entry_fills_later_then_stop_hits(cfg, clock):
+async def test_zone_call_waits_then_enters_at_market(cfg, clock):
     rig = Rig(cfg, {"NVDA-USD": 148.5})
     await rig.send(clock.msg("canh limit short 150-151 NVDA stop  153\n\nTP1: 147\nTP2:  143"))
     pos = rig.trader.positions["NVDA-USD"]
-    assert pos.pending_id and pos.qty == 0 and pos.pending_price == 150.0
+    assert pos.waiting and pos.pending_price == 150.0
+    assert not rig.ex.pos and not rig.ex.stops  # nothing sent to QFEX while waiting
+    assert any("WAITING" in r for r in rig.reports)
+
+    rig.price("NVDA-USD", 149.0)
+    await rig.trader.check_triggers()
+    assert pos.waiting  # not in the zone yet
 
     rig.price("NVDA-USD", 150.2)
-    await rig.poll()
-    assert pos.pending_id is None and pos.qty > 0
+    await rig.trader.check_triggers()
+    assert not pos.waiting and pos.qty > 0 and pos.entry_price == 150.2  # market fill
+    assert rig.ex.pos["NVDA-USD"]["qty"] == pytest.approx(-pos.qty)
     assert pos.sl_id and [t.price for t in pos.tps] == [147, 143]
+    assert any("zone 150 reached" in r for r in rig.reports)
 
     rig.price("NVDA-USD", 153.5)  # stop loss
     await rig.poll()
@@ -132,12 +140,21 @@ async def test_limit_entry_fills_later_then_stop_hits(cfg, clock):
     assert not rig.ex.stops  # leftover take-profits cancelled
 
 
-async def test_limit_entry_expires(cfg, clock):
+async def test_zone_call_expires(cfg, clock):
     cfg.manual.limit_order_ttl_minutes = 0
     rig = Rig(cfg, {"NVDA-USD": 148.5})
     await rig.send(clock.msg("canh limit short 150-151 NVDA stop  153"))
-    await rig.poll()
-    assert not rig.trader.positions and not rig.ex.limits
+    await rig.trader.check_triggers()
+    assert not rig.trader.positions and not rig.ex.pos
+    assert any("never reached" in r for r in rig.reports)
+
+
+async def test_close_drops_a_waiting_zone_call(cfg, clock):
+    rig = Rig(cfg, {"NVDA-USD": 148.5})
+    await rig.send(clock.msg("canh limit short 150-151 NVDA stop  153"))
+    await rig.send(clock.msg("Stop nvda ae ạ", after=600))
+    assert not rig.trader.positions and not rig.ex.pos
+    assert any("Dropped the waiting" in r for r in rig.reports)
 
 
 async def test_increase_signal_adds_size(cfg, clock):
@@ -178,27 +195,26 @@ async def test_stop_far_from_price_is_rejected(cfg, clock):
 
 
 # -- sizing ----------------------------------------------------------------------
-async def test_weak_signal_gets_quarter_size(cfg, clock):
+@pytest.mark.parametrize("header, size_pct", [
+    ("🟢 MẠNH | MỞ LONG NVDA @ 164.0\nVào 2.5% vốn", 400),
+    ("🟢 CAO 🐋 ⭐ · 🌊 SWING (~1.4d) | MỞ LONG NVDA @ 164.0\nSize 2.3% · 2 ví", 400),
+    ("🟡 TB 🐋 ⭐ · 🏔️ SWING DÀI (~4d) | MỞ LONG NVDA @ 164.0\nSize 0.5% (1/4) · 2 ví", 200),
+    ("🔴 YẾU | MỞ SHORT NVDA @ 164.0\nVào 0.9% vốn (1/4 cỡ)", 100),
+    ("🟠 THĂM DÒ ⭐ · ⚡ INTRADAY (~20h) | MỞ SHORT NVDA @ 164.0\nSize 0.8% (1/4)", 50),
+    ("🟣 SIÊU · ⚡ INTRADAY (~20h) | MỞ LONG NVDA @ 164.0\nSize 1%", 100),  # unknown tier -> size_pct
+])
+async def test_size_per_tier(cfg, clock, header, size_pct):
     rig = Rig(cfg, {"NVDA-USD": 164.0})
-    await rig.send(clock.bot("🔴 YẾU | MỞ SHORT NVDA @ 164.24\nVào 0.5% vốn (1/4 cỡ)"))
+    await rig.send(clock.bot(header))
     pos = rig.trader.positions["NVDA-USD"]
-    assert pos.qty * 164.0 == pytest.approx(10_000 * 3.0 * 0.5 / 2.5, rel=0.01)  # 300% x 0.5/2.5 = 60% of equity
+    assert pos.qty * 164.0 == pytest.approx(10_000 * size_pct / 100, rel=0.01)
 
 
-async def test_strong_tiers_get_strong_size(cfg, clock):
-    rig = Rig(cfg, {"ANTHROPIC-USD": 83.5, "NVDA-USD": 164.0})
-    await rig.send(clock.bot("🟢 CAO 🐋 ⭐ · 🌊 SWING (~1.4d) | MỞ LONG ANT @ 83.51\nSize 2.3% · 2 ví"))
-    assert rig.trader.positions["ANTHROPIC-USD"].qty * 83.5 == pytest.approx(40_000, rel=0.01)  # CAO = 400%
-    cfg.stock_bot.follow_signal_size = False
-    await rig.send(clock.bot("🟠 THĂM DÒ ⭐ · 🏔️ SWING DÀI (~4d) | MỞ SHORT NVDA @ 164.0\nSize 0.5% (1/4)"))
-    assert rig.trader.positions["NVDA-USD"].qty * 164.0 == pytest.approx(30_000, rel=0.01)  # not strong = 300%
-
-
-async def test_flat_size_when_not_following_signal(cfg, clock):
-    cfg.stock_bot.follow_signal_size = False
+async def test_tier_set_to_zero_is_not_copied(cfg, clock):
+    cfg.stock_bot.tier_size_pct["tham_do"] = 0
     rig = Rig(cfg, {"NVDA-USD": 164.0})
-    await rig.send(clock.bot("🔴 YẾU | MỞ SHORT NVDA @ 164.24\nVào 0.5% vốn (1/4 cỡ)"))
-    assert rig.trader.positions["NVDA-USD"].qty * 164.0 == pytest.approx(30_000, rel=0.01)
+    await rig.send(clock.bot("🟠 THĂM DÒ ⭐ · ⚡ INTRADAY (~20h) | MỞ SHORT NVDA @ 164.0\nSize 0.8% (1/4)"))
+    assert not rig.trader.positions and not rig.ex.pos
 
 
 async def test_small_call_size(cfg, clock):

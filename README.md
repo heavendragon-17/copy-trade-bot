@@ -16,7 +16,7 @@ The topic has two kinds of signals, and the bot handles both.
 | Message | Bot action |
 |---|---|
 | `🟢 MẠNH \| MỞ LONG SOXL @ 60.92` · `Vào 2.5% vốn` | A strong signal: opens a long worth 400% of the account, with a 3% protective stop (`stop_loss_pct`). |
-| `🔴 YẾU \| MỞ SHORT NVDA @ 164.24` · `Vào 0.5% vốn (1/4 cỡ)` | A weak signal: opens a short scaled down by its own size (60% of the account) when `follow_signal_size` is on. |
+| `🟡 TB \| MỞ LONG MRNA @ 242.39` / `🔴 YẾU …` / `🟠 THĂM DÒ …` | Smaller tiers: 200%, 100% and 50% of the account (`tier_size_pct`). |
 | `🔴 YẾU 🐋 \| TĂNG SHORT NVDA @ 165.01` · `1.7% → 5.0% vốn` | Grows the position by the same ratio, up to `max_size_pct_per_trade`. |
 | `⚪ THOÁT \| ĐÓNG LONG SOXL @ 65.06` | Closes the position. |
 
@@ -55,8 +55,8 @@ uses 40% of the account as margin.
 | Signal | Size |
 |---|---|
 | Trunk's call | `manual.size_pct` (300%), halved when he says "vol nhỏ" / "nhẹ" |
-| STOCK bot, strong tier (MẠNH, CAO) | `stock_bot.strong_size_pct` (400%) |
-| STOCK bot, other tiers (YẾU, THĂM DÒ, usually "1/4 cỡ") | `stock_bot.size_pct` (300%), scaled by its own size: "0.5%" = 0.5 / 2.5 × 300% = 60% (`follow_signal_size: false` = always 300%) |
+| STOCK bot 🟢 MẠNH / 🟢 CAO | `stock_bot.tier_size_pct` 400% |
+| STOCK bot 🟡 TB · 🔴 YẾU · 🟠 THĂM DÒ | 200% · 100% · 50% (`0` = don't copy that tier). A tier label the bot starts using later gets `stock_bot.size_pct` (100%). |
 
 A trade is then shrunk if needed, never grown:
 - `max_size_pct_per_trade` (400%) per position, and `max_total_size_pct` (1200%) for all open positions together. At 10x leverage, margin runs out at about 900% first.
@@ -69,8 +69,8 @@ A trade is then shrunk if needed, never grown:
 - Stop loss and take profit are real orders on QFEX, so they still work if the bot is offline.
 - At most `max_open_positions` (5) at once.
 - If a stop or take-profit order is cancelled by something other than the bot (by hand, or a cancel-on-disconnect), the bot places it again.
-- Entries and exits are limit-IOC orders priced `slippage_pct` through the market, never unbounded market orders.
-- Unmatched limit entries are cancelled after `limit_order_ttl_minutes`.
+- Entries and exits are **market orders**. If a fill lands more than `max_price_deviation_pct` from the pre-trade price (a thin book), the bot warns you. QFEX's stop-loss and take-profit orders also execute at market when triggered.
+- Limit-zone calls (`canh limit short 150-151 NVDA`) send nothing to QFEX at first. The bot checks the price every `zone_check_seconds` (3 s) and enters at market once it reaches the zone. A waiting call is dropped after `limit_order_ttl_minutes`, on a close message, or if the price has already passed the stop when the zone is reached.
 - Messages older than 2 minutes are ignored, for example after a reconnect.
 - Ticker mapping: `XYZ100` → `US100-USD`, `SP500` → `US500-USD`, `ANT` → `ANTHROPIC-USD`. `SKHX` has no USD market on QFEX and is skipped.
 
@@ -121,7 +121,7 @@ Run the tests:
 
 1. Run in dry-run for several days and read the Saved Messages reports.
 2. Create a QFEX **subaccount** for the copy bot, transfer funds to it, and create an API key whose account access is **only that subaccount**. Put its UUID in `qfex.account_id`. Live mode refuses to start without it, so the copy bot can never trade on, or net against, another bot's account.
-3. Set `mode: live` in `config.yaml`. Consider starting smaller (e.g. `size_pct: 100`, `strong_size_pct: 150`) for the first days.
+3. Set `mode: live` in `config.yaml`. Consider smaller `tier_size_pct` / `manual.size_pct` values for the first days.
 4. Don't trade by hand in that subaccount. The bot reconciles its positions against the account and would misread your trades. At startup it warns if the account holds positions it didn't open.
 
 ## Running on the EC2 host next to the MM bot
