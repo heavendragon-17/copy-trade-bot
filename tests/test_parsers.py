@@ -50,8 +50,50 @@ def test_tiers_including_tb_and_unknown():
     assert tier("🟣 SIÊU · ⚡ INTRADAY (~20h) | MỞ LONG NVDA @ 164.0\nSize 1%") == "sieu"
 
 
+HOOD_DEC = """🟢 MỞ LONG HOOD @ 68.82
+Độ tin cậy: CAO · Kiểu: ⚡ Trong ngày (~20 giờ)
+
+• Gợi ý đi vốn: 2.0% tài khoản
+• Phe LONG: 2 ví đang giữ $27k
+
+• Ví chính: 0xa43c…866b (https://hyperdash.com/address/0xa43c4585e065535964267ae5548e20af9c1d866b) (vốn $17k · 30 ngày +25%)
+• Giá hiện tại: ⚠️ đã chạy xa +5.7% so với giá ví (TB 65.10)
+🤖 Tin gửi tự động"""
+
+ANT_DEC = """🟠 MỞ SHORT ANT @ 114.92
+Độ tin cậy: THĂM DÒ ⭐ · Kiểu: 🌊 Swing (~1 ngày)
+
+• Gợi ý đi vốn: 0.6% tài khoản (đi nhỏ 1/4)
+• Phe SHORT: 4 ví đang giữ $270k
+• Phe LONG (ngược chiều): 2 ví đang giữ $168k
+
+• Ví chính: 0x323f…b88d (https://hyperdash.com/address/0x323f5af42fad4f877e84488b39443f42b964b88d) (vốn $91k · 30 ngày +46%)
+• Giá hiện tại: chênh nhẹ +1.1% so với giá ví (TB 116.15)
+🤖 Tin gửi tự động"""
+
+
+def test_bot_open_dec_2026_format():
+    """No "|" in the header; the tier is on its own "Độ tin cậy:" line."""
+    h = stock_bot.parse(HOOD_DEC)
+    assert (h.action, h.side, h.ticker, h.price, h.size_pct, h.tier) == ("open", "long", "HOOD", 68.82, 2.0, "cao")
+    a = stock_bot.parse(ANT_DEC)
+    assert (a.action, a.side, a.ticker, a.price, a.size_pct, a.tier) == ("open", "short", "ANT", 114.92, 0.6, "tham_do")
+    c = stock_bot.parse("⚪ ĐÓNG LONG HOOD @ 70.10\nLãi +1.86%")
+    assert (c.action, c.side, c.ticker, c.price, c.tier) == ("close", "long", "HOOD", 70.10, None)
+
+
+def test_bot_dec_2026_format_is_traded(cfg, clock):
+    r = router(cfg)
+    [h] = r.process(clock.bot(HOOD_DEC))
+    assert isinstance(h, OpenPosition) and (h.ticker, h.side, h.tier, h.ref_price) == ("HOOD", "long", "cao", 68.82)
+    [a] = r.process(clock.bot(ANT_DEC))
+    assert isinstance(a, OpenPosition) and (a.ticker, a.side, a.tier) == ("ANT", "short", "tham_do")
+
+
 def test_whale_alert_is_not_a_signal():
     assert stock_bot.parse("↗ HIP-3 · Tăng short XYZ100 12.0% → 16.9% vốn @ 27,566\n0xe653…e6d2 bán $129k") is None
+    # Without a "|", the action must start its line (only emoji before it).
+    assert stock_bot.parse("↗ HIP-3 · TĂNG SHORT XYZ100 @ 27,566") is None
 
 
 def test_bot_duplicates_and_tiers(cfg, clock):
@@ -87,6 +129,24 @@ def test_call_in_one_message(cfg, clock):
     r = router(cfg)
     [o] = r.process(clock.msg("LONG MSTR \nentry now - 90\nSTL dưới 89\nTp quanh vùng 94"))
     assert (o.ticker, o.side, o.entry_type, o.ref_price, o.stop_loss, o.take_profits) == ("MSTR", "long", "market", 90, 89, [94])
+
+
+def test_stop_and_entry_typed_against_the_number(cfg, clock):
+    r = router(cfg)
+    [o] = r.process(clock.msg("short TSLA\nEntry 422\nStl427\nTP1: 415"))
+    assert (o.ticker, o.side, o.entry_type, o.entry_low, o.stop_loss, o.take_profits) == ("TSLA", "short", "limit", 422, 427, [415])
+    [p] = r.process(clock.msg("long MU entry606 sl601", after=600))
+    assert (p.ticker, p.entry_low, p.stop_loss) == ("MU", 606, 601)
+
+
+def test_call_with_entry_on_its_own_message(cfg, clock):
+    r = router(cfg)
+    assert r.process(clock.msg("short TSLA")) == []
+    assert r.process(clock.msg("Entry 422")) == []
+    [o] = r.process(clock.msg("Stl427"))
+    assert (o.ticker, o.side, o.entry_type, o.entry_low, o.stop_loss) == ("TSLA", "short", "limit", 422, 427)
+    [tp] = r.process(clock.msg("TP1: 415"))
+    assert isinstance(tp, ManagePosition) and (tp.ticker, tp.tp_index, tp.take_profit) == ("TSLA", 1, 415)
 
 
 def test_limit_zone_short_with_two_tps(cfg, clock):

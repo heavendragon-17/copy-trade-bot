@@ -47,14 +47,15 @@ _TOKEN = re.compile(r"(?<![\w$])(\$?)([A-Za-z][A-Za-z0-9.]{0,9})(?!\w)")
 _SIDE = re.compile(r"\b(long|short|buy|sell)\b")
 _SIDE_MAP = {"long": "long", "buy": "long", "short": "short", "sell": "short"}
 
-_ENTRY = re.compile(rf"\bentry\b[^\d\n]{{0,15}}?(?P<a>now|{NUM})(?:\s*[-–~]\s*(?P<b>now|{NUM}))?")
+# (?:\b|(?=\d)): the keyword may be typed right against its number ("Entry422", "Stl427").
+_ENTRY = re.compile(rf"\bentry(?:\b|(?=\d))[^\d\n]{{0,15}}?(?P<a>now|{NUM})(?:\s*[-–~]\s*(?P<b>now|{NUM}))?")
 _AFTER_SIDE = re.compile(
     rf"\b(?:long|short|buy|sell)\b(?:\s+(?:scalp|limit|lai|nhe))*(?:\s+\$?[a-z][a-z0-9.]*)?"
     rf"\s+(?P<a>{NUM})(?:\s*[-–~]\s*(?P<b>{NUM}|now))?"
 )
 _FILLER = r"(?:(?:duoi|tren|o|tai|quanh|vung|khoang|dau|dan|nhe)\s+)*"
 _STOP = re.compile(
-    rf"\b(?:stl|sl|stoploss|stop\s*loss|stop)\b\s*[:\-]?\s*{_FILLER}(?P<v>be\b|{NUM}\s*%?)"
+    rf"\b(?:stl|sl|stoploss|stop\s*loss|stop)(?:\b|(?=\d))\s*[:\-]?\s*{_FILLER}(?P<v>be\b|{NUM}\s*%?)"
 )
 _TP = re.compile(rf"\btp\s*(?P<idx>\d)?\b\s*[:\-]?\s*{_FILLER}(?P<v>{NUM})\s*(?P<pct>%)?")
 _SMALL = re.compile(r"\b(?:vol\s*(?:nho|nhot|nhe)|nho|nhot|bet nhe|size nho)\b")
@@ -251,7 +252,8 @@ class ManualParser:
         if _FULL.search(t) or _BE.search(t) or _fraction(t) or _TAKEN.search(t):
             return False  # "tp 50% r", "stl be": managing the trade, not adding levels
         price, pct, _ = _stop(t)
-        return price is not None or pct is not None or bool(_tps(t)) or bool(_SMALL.search(t))
+        entry = call.entry_low is None and not call.emitted and bool(_ENTRY.search(t))  # "Entry 422" on its own line
+        return price is not None or pct is not None or bool(_tps(t)) or bool(_SMALL.search(t)) or entry
 
     @staticmethod
     def _follow_up_levels(call: _Call, t: str, msg_id: int) -> list[Action]:

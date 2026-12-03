@@ -17,8 +17,14 @@ Formats seen in the group (first line, then a details line):
     ⚪ THOÁT | ĐÓNG LONG SOXL @ 65.06
     Lãi +2.37% (vào 63.55 lúc 13/11 15:42) · ...
 
-The "↗ HIP-3 · Tăng short XYZ100 ..." whale alerts have no "|" header and are
-not signals; they do not match.
+Since December 2026 the header has no "|" and the tier has its own line:
+
+    🟢 MỞ LONG HOOD @ 68.82
+    Độ tin cậy: CAO · Kiểu: ⚡ Trong ngày (~20 giờ)
+    • Gợi ý đi vốn: 2.0% tài khoản
+
+The "↗ HIP-3 · Tăng short XYZ100 ..." whale alerts are not signals and do not
+match: the action and side are not in capitals and no "@ price" follows the ticker.
 """
 from __future__ import annotations
 
@@ -28,11 +34,14 @@ from dataclasses import dataclass
 
 from ..textutil import NUM, normalize, parse_number
 
+# "<tier> | MỞ LONG X @ 1.0", or (newer) "🟢 MỞ LONG X @ 1.0" with only emoji before it on its line.
 _HEADER = re.compile(
-    rf"(?P<tier>[^|\n]*)\|\s*(?P<action>MỞ|ĐÓNG|TĂNG|GIẢM)\s+(?P<side>LONG|SHORT)\s+"
-    rf"(?P<ticker>[A-Z0-9.]+)\s*@\s*(?P<price>{NUM})"
+    rf"(?:(?P<tier>[^|\n]*)\||^[^\w\n|]*)\s*(?P<action>MỞ|ĐÓNG|TĂNG|GIẢM)\s+(?P<side>LONG|SHORT)\s+"
+    rf"(?P<ticker>[A-Z0-9.]+)\s*@\s*(?P<price>{NUM})",
+    re.M,
 )
-_SIZE_OPEN = re.compile(rf"(?:Vào|Size)\s+(?P<pct>{NUM})\s*%")
+_TIER_LINE = re.compile(r"do tin cay\s*:\s*(?P<tier>[^·\n]*)")  # normalized "Độ tin cậy: CAO · ..."
+_SIZE_OPEN = re.compile(rf"(?:Vào\s+|Size\s+|đi vốn\s*:\s*)(?P<pct>{NUM})\s*%", re.I)
 _SIZE_CHANGE = re.compile(rf"(?P<a>{NUM})\s*%\s*→\s*(?P<b>{NUM})\s*%")
 # Strength labels before the "|", normalized: MẠNH, CAO, TB (trung bình), YẾU, THĂM DÒ.
 _TIER = re.compile(r"\b(tham do|trung binh|manh|cao|tb|yeu)\b")
@@ -63,7 +72,11 @@ def parse(text: str) -> BotSignal | None:
     price = parse_number(m["price"])
     if price is None:
         return None
-    tier_text = normalize(m["tier"])
+    rest = text[m.end():]
+    tier_text = normalize(m["tier"] or "")
+    line = _TIER_LINE.search(normalize(rest))
+    if line and not _TIER.search(tier_text):
+        tier_text = line["tier"]
     known = _TIER.search(tier_text)
     if known:
         tier = _TIER_SLUG.get(known[1], known[1])
@@ -77,7 +90,6 @@ def parse(text: str) -> BotSignal | None:
         price=price,
         tier=tier,
     )
-    rest = text[m.end():]
     if sig.action == "open":
         s = _SIZE_OPEN.search(rest)
         if s:

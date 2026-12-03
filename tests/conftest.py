@@ -19,7 +19,7 @@ REFDATA = [
     _row("SOXL-USD", maxlev=10), _row("NVDA-USD", minq="0.1", maxlev=30), _row("MU-USD"), _row("MSTR-USD", lot="0.01", minq="0.1"),
     _row("ANTHROPIC-USD", maxlev=50), _row("US100-USD", tick="1", lot="0.0001", minq="0.001", maxlev=40),
     _row("SNDK-USD"), _row("SOXS-USD", lot="0.01", minq="0.1", maxlev=10), _row("NBIS-USD", maxlev=10),
-    _row("AMD-USD"), _row("BE-USD"), _row("NOW-USD"),
+    _row("AMD-USD"), _row("BE-USD"), _row("NOW-USD"), _row("TSLA-USD"), _row("HOOD-USD"),
 ]
 
 
