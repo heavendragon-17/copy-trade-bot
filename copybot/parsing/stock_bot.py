@@ -17,11 +17,15 @@ Formats seen in the group (first line, then a details line):
     ⚪ THOÁT | ĐÓNG LONG SOXL @ 65.06
     Lãi +2.37% (vào 63.55 lúc 13/11 15:42) · ...
 
-Since December 2026 the header has no "|" and the tier has its own line:
+Since December 2026 the header has no "|" and the tier has its own line; exits use "·"
+and sometimes a "$" before the price:
 
     🟢 MỞ LONG HOOD @ 68.82
     Độ tin cậy: CAO · Kiểu: ⚡ Trong ngày (~20 giờ)
     • Gợi ý đi vốn: 2.0% tài khoản
+
+    ⚪ THOÁT · ĐÓNG SHORT ANT @ $113.67
+    Kết quả: Lãi +1.09% | Vào TB: $114.92 (03/12 18:49)
 
 The "↗ HIP-3 · Tăng short XYZ100 ..." whale alerts are not signals and do not
 match: the action and side are not in capitals and no "@ price" follows the ticker.
@@ -34,10 +38,12 @@ from dataclasses import dataclass
 
 from ..textutil import NUM, normalize, parse_number
 
-# "<tier> | MỞ LONG X @ 1.0", or (newer) "🟢 MỞ LONG X @ 1.0" with only emoji before it on its line.
+# "<tier> | MỞ LONG X @ 1.0", "⚪ THOÁT · ĐÓNG LONG X @ $1.0", or "🟢 MỞ LONG X @ 1.0" with only
+# emoji before it on its line. The label before the action may itself contain "·"
+# ("🟢 CAO ⭐ · 🌊 SWING (~1.4d) | MỞ ..."): the lazy match ends at the separator right before the action.
 _HEADER = re.compile(
-    rf"(?:(?P<tier>[^|\n]*)\||^[^\w\n|]*)\s*(?P<action>MỞ|ĐÓNG|TĂNG|GIẢM)\s+(?P<side>LONG|SHORT)\s+"
-    rf"(?P<ticker>[A-Z0-9.]+)\s*@\s*(?P<price>{NUM})",
+    rf"(?:(?P<tier>[^|\n]*?)[|·]|^[^\w\n|]*)\s*(?P<action>MỞ|ĐÓNG|TĂNG|GIẢM)\s+(?P<side>LONG|SHORT)\s+"
+    rf"(?P<ticker>[A-Z0-9.]+)\s*@\s*\$?(?P<price>{NUM})",
     re.M,
 )
 _TIER_LINE = re.compile(r"do tin cay\s*:\s*(?P<tier>[^·\n]*)")  # normalized "Độ tin cậy: CAO · ..."

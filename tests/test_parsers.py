@@ -82,6 +82,15 @@ def test_bot_open_dec_2026_format():
     assert (c.action, c.side, c.ticker, c.price, c.tier) == ("close", "long", "HOOD", 70.10, None)
 
 
+def test_bot_exit_dec_2026_format():
+    """Exits seen live on 3 Dec: "·" instead of "|", and a "$" before the price."""
+    a = stock_bot.parse("⚪ THOÁT · ĐÓNG LONG AAPL @ 348.38\n\n• Kết quả: Lỗ -0.84% (vào 351.34 lúc 03/12 00:30)\n"
+                        "• Nguyên nhân: danh sách ví mới không giữ mã này\n🤖 Tin gửi tự động")
+    assert (a.action, a.side, a.ticker, a.price) == ("close", "long", "AAPL", 348.38)
+    b = stock_bot.parse("⚪ THOÁT · ĐÓNG SHORT ANT @ $113.67\nKết quả: Lãi +1.09% | Vào TB: $114.92 (03/12 18:49)\n🤖 Tin gửi tự động")
+    assert (b.action, b.side, b.ticker, b.price) == ("close", "short", "ANT", 113.67)
+
+
 def test_bot_dec_2026_format_is_traded(cfg, clock):
     r = router(cfg)
     [h] = r.process(clock.bot(HOOD_DEC))
@@ -92,8 +101,8 @@ def test_bot_dec_2026_format_is_traded(cfg, clock):
 
 def test_whale_alert_is_not_a_signal():
     assert stock_bot.parse("↗ HIP-3 · Tăng short XYZ100 12.0% → 16.9% vốn @ 27,566\n0xe653…e6d2 bán $129k") is None
-    # Without a "|", the action must start its line (only emoji before it).
-    assert stock_bot.parse("↗ HIP-3 · TĂNG SHORT XYZ100 @ 27,566") is None
+    # Even in capitals: the "12.0% → 16.9% vốn" between ticker and "@" is not a signal header.
+    assert stock_bot.parse("↗ HIP-3 · TĂNG SHORT XYZ100 12.0% → 16.9% vốn @ 27,566") is None
 
 
 def test_bot_duplicates_and_tiers(cfg, clock):

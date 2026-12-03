@@ -62,6 +62,7 @@ _SMALL = re.compile(r"\b(?:vol\s*(?:nho|nhot|nhe)|nho|nhot|bet nhe|size nho)\b")
 _LIMIT = re.compile(r"\blimit\b")
 
 _PREPARE = re.compile(r"\b(?:cbi|chuan bi|canh|sap|chua)\b")
+_TRADE_TALK = re.compile(r"\b(?:tp\d?|stl|sl|stop|chot|te|entry|long|short|buy|sell|cbi|chuan bi|canh)\b")
 _BE = re.compile(r"\b(?:stl|sl|stop|keo|doi|ve|giu)\s+(?:o\s+)?be\b")
 _BE_UPPER = re.compile(r"\bBE\b")
 _FULL = re.compile(
@@ -223,6 +224,19 @@ class ManualParser:
         if self.follow_management:
             actions += self._management(msg, t, tickers)
         return actions
+
+    def mentioned(self, msg: ChatMessage) -> str | None:
+        """The symbol a trade-talk message names ("cbi tp 1 tsla"), even when it asks for nothing.
+
+        The router makes it the current topic, so the next "tp ở 416" is read as being about it.
+        """
+        if msg.forwarded_from and msg.forwarded_from != msg.sender_name:
+            return None
+        t = normalize(msg.text or "")
+        if not _TRADE_TALK.search(t):
+            return None
+        tickers = find_tickers(msg.text or "", self.known)
+        return tickers[0] if tickers else None
 
     def tick(self, now: datetime) -> list[Action]:
         call = self.active

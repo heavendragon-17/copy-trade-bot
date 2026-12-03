@@ -30,8 +30,15 @@ class Router:
             if sig:
                 return self._resolve(self._bot_actions(sig, msg), msg.date)
         if self.cfg.manual.enabled and msg.sender_id in self.manual_senders:
-            return self._resolve(self.manual.process(msg), msg.date)
+            actions = self.manual.process(msg)
+            named = self.manual.mentioned(msg)
+            if named and not any(getattr(a, "ticker", None) for a in actions):
+                self._push_context(named, msg.date)  # "cbi tp 1 tsla": no action, but TSLA is now the topic
+            return self._resolve(actions, msg.date)
         return self._resolve(self.manual.tick(msg.date), msg.date)
+
+    def _push_context(self, ticker: str, when: datetime) -> None:
+        self._context = [(ticker, when)] + [c for c in self._context if c[0] != ticker][:9]
 
     def tick(self, now: datetime) -> list[Action]:
         return self._resolve(self.manual.tick(now), now)
@@ -71,7 +78,7 @@ class Router:
                 # A bot exit closes that symbol, so it is not what the caller's
                 # next "stl be" / "tp 1" refers to.
                 if not (isinstance(a, ClosePosition) and a.source == "stock_bot"):
-                    self._context = [(a.ticker, now)] + [c for c in self._context if c[0] != a.ticker][:9]
+                    self._push_context(a.ticker, now)
             elif isinstance(a, (ManagePosition, ClosePosition)):
                 recent = [t for t, ts in self._context if now - ts <= ttl]
                 if not recent:

@@ -192,6 +192,17 @@ async def test_stop_follow_up_goes_to_the_position_it_fits(cfg, clock):
     assert rig.trader.positions["ANTHROPIC-USD"].sl_price == pytest.approx(96.9)  # untouched 3% stop
 
 
+async def test_follow_up_about_a_symbol_the_bot_does_not_hold(cfg, clock):
+    """Live on 3 Dec: "tp ở 416" was about TSLA (a call the bot had missed) but landed on AAPL."""
+    rig = Rig(cfg, {"AAPL-USD": 351.4, "TSLA-USD": 418.2})
+    await rig.send(clock.bot("🟠 THĂM DÒ 🐋 ⭐ · 🌊 SWING (~2.8d) | MỞ LONG AAPL @ 351.34\nSize 0.7% (1/4)"))
+    await rig.send(clock.msg("cbi tp 1 tsla nha ae"))
+    await rig.send(clock.msg("có thể tp ở 416 trc cx đc ạ"))
+    pos = rig.trader.positions["AAPL-USD"]
+    assert not pos.tps and not pos.tp_prices
+    assert all(s["kind"] == "STOP_LOSS" for s in rig.ex.stops.values())
+
+
 async def test_stop_far_from_price_is_rejected(cfg, clock):
     rig = Rig(cfg, {"ANTHROPIC-USD": 99.9})
     await rig.send(clock.bot("🟢 CAO 🐋 ⭐ · 🌊 SWING (~1.4d) | MỞ LONG ANT @ 99.90\nSize 2.3%"))

@@ -162,12 +162,22 @@ class Trader:
         return ok_side and abs(stop - price) / price <= MAX_STOP_DISTANCE
 
     async def _pick_position(self, a: ManagePosition) -> Position | None:
-        """For an implied symbol, prefer the recent position that a quoted price level fits."""
+        """For an implied symbol, the most recent symbol that a quoted price level fits.
+
+        Symbols the bot does not hold count too: "tp ở 416" right after talk about TSLA (at 418)
+        is about TSLA even if the bot skipped that call, and must not land on an older AAPL position.
+        """
         level = a.stop_loss if a.stop_loss is not None else a.take_profit
         if level is not None and len(a.candidates) > 1:
             for t in a.candidates:
-                pos = self._position_for(t)
+                info = self._info(t)
+                if not info:
+                    continue
+                pos = self.positions.get(info.symbol)
                 if not pos:
+                    price = await self._price(info.symbol)
+                    if price and abs(level - price) / price <= MAX_STOP_DISTANCE:
+                        return None  # about a symbol the bot doesn't hold
                     continue
                 price = await self._price(pos.symbol) or pos.entry_price
                 fits = (self._valid_stop(pos.is_long, level, price) if a.stop_loss is not None
