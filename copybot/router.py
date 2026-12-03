@@ -65,6 +65,8 @@ class Router:
             if isinstance(a, Skipped):
                 out.append(a)
                 continue
+            if a.at is None:
+                a.at = now
             if a.ticker:
                 # A bot exit closes that symbol, so it is not what the caller's
                 # next "stl be" / "tp 1" refers to.

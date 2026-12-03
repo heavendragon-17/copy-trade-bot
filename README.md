@@ -68,11 +68,37 @@ A trade is then shrunk if needed, never grown:
 ### Safety checks before every entry
 
 - The QFEX price must be within `max_price_deviation_pct` (3%) of the signal's price. This catches stale signals and symbols that don't match. For example, calls quote SNDK at ~840 while QFEX's SNDK-USD trades at ~87, so those calls are skipped.
+- No chasing: a market entry is skipped if the price has already moved more than `max_chase_pct` (1%) past the signal's price in the trade's direction. A move the other way (a cheaper entry) is fine.
 - Stop loss and take profit are real orders on QFEX, so they still work if the bot is offline.
 - At most `max_open_positions` (5) at once.
 - If a stop or take-profit order is cancelled by something other than the bot (by hand, or a cancel-on-disconnect), the bot places it again.
-- Entries and exits are **market orders**. If a fill lands more than `max_price_deviation_pct` from the pre-trade price (a thin book), the bot warns you. QFEX's stop-loss and take-profit orders also execute at market when triggered.
-- Limit-zone calls (`canh limit short 150-151 NVDA`) send nothing to QFEX at first. The bot checks the price every `zone_check_seconds` (3 s) and enters at market once it reaches the zone. A waiting call is dropped after `limit_order_ttl_minutes`, on a close message, or if the price has already passed the stop when the zone is reached.
+- Limit-zone calls (`canh limit short 150-151 NVDA`) send nothing to QFEX at first. The bot checks the price every `zone_check_seconds` (3 s) and enters once it reaches the zone. A waiting call is dropped after `limit_order_ttl_minutes`, on a close message, or if the price has already passed the stop when the zone is reached.
+
+### How orders are sent
+
+Entries and exits take liquidity right away, but never at any price. Just before sending, the bot reads the QFEX order book and sends a limit order that fills immediately at up to `max_slippage_bps` (10 bp = 0.10%) past the best bid/ask, and cancels whatever the book can't fill there. What's left is retried on a fresh book (`retries`, 1 s apart).
+- An entry that only partly fills keeps what it got and says so in the report.
+- Exits that still have something left after the retries finish with a plain market order (`exit_market_fallback`), so a position is never left open.
+- Entries skip a book whose bid/ask spread is wider than `max_spread_bps` (50 bp).
+- QFEX's stop-loss and take-profit orders still execute at market when triggered.
+
+Every order is written to `data/fills.csv`: the bid/ask when it was sent, the fill price, slippage against the mid and against the signal's price, and how long after the signal it went out. Reports show the slippage too (`slip +2.1 bp vs mid`). Dry runs fill against the real QFEX order book, so they show realistic slippage.
+
+## Control bot: reports and commands
+
+Give the copy bot its own Telegram bot and it sends every report there, with buttons, and takes commands:
+
+| Command | What it does |
+|---|---|
+| `/pos` | The bot's positions with live PnL, and Close buttons for each. |
+| `/close NVDA` | Close at the best price: a limit order on your side of the book (no spread paid), moved if someone posts a better price, for up to `patient_close_seconds` (45 s). Whatever is left is then closed like a normal exit. |
+| `/close NVDA 50%` | Close half. |
+| `/close NVDA now` | Close right away, like a normal exit. |
+| `/close all` / `/close all now` | Every position. Asks you to confirm first. |
+
+Every OPEN report has **Close 50%**, **Close all** (both wait for the best price) and **Close now** buttons. A STOCK bot or caller exit for a symbol that is being closed this way makes it finish at market right away.
+
+Setup: message [@BotFather](https://t.me/BotFather), send `/newbot`, and put the token it gives you in `.env` as `CONTROL_BOT_TOKEN`. Then open your new bot in Telegram and press **Start**. The bot only obeys the Telegram account the copy bot logs in as (or `control.owner_id`) and ignores everyone else. Until you press Start, reports go to Saved Messages.
 - Messages older than 2 minutes are ignored, for example after a reconnect.
 - Ticker mapping: `XYZ100` → `US100-USD`, `SP500` → `US500-USD`, `ANT` → `ANTHROPIC-USD`. `SKHX` has no USD market on QFEX and is skipped.
 
@@ -92,6 +118,7 @@ Then fill in `.env`:
 
 - **Telegram:** create an API app for your own account at <https://my.telegram.org> → *API development tools*, and put the values in `TG_API_ID` / `TG_API_HASH`. The bot reads the group as you, so your account must be a member of the group.
 - **QFEX** (live mode only): go to qfex.com → profile → *Developer Settings* → generate API keys with **Execute orders, View orders, View positions, View balance** only. **Never give the key withdrawal permissions.**
+- **Control bot** (optional): `CONTROL_BOT_TOKEN`, see [Control bot](#control-bot-reports-and-commands).
 
 Check the connections. This logs in to Telegram the first time, which asks for your phone number and login code, and it places no orders:
 
@@ -105,7 +132,7 @@ Check the connections. This logs in to Telegram the first time, which asks for y
 .\.venv\Scripts\python -m copybot run
 ```
 
-Every action is logged to the console and to `logs/copybot.log`. It is also sent to your Telegram **Saved Messages** (`notify_saved_messages`). Dry-run positions are kept in `data/`.
+Every action is logged to the console and to `logs/copybot.log`. It is also sent to your control bot, or without one to your Telegram **Saved Messages** (`notify_saved_messages`). Dry-run positions are kept in `data/`, and every order's slippage in `data/fills.csv`.
 
 See what the bot would have done with a chat export (Telegram Desktop → group → ⋮ → Export chat history → JSON):
 
@@ -121,7 +148,7 @@ Run the tests:
 
 ## Going live
 
-1. Run in dry-run for several days and read the Saved Messages reports.
+1. Run in dry-run for several days and read the reports.
 2. Create a QFEX **subaccount** for the copy bot, transfer funds to it, and create an API key whose account access is **only that subaccount**. Put its UUID in `qfex.account_id`. Live mode refuses to start without it, so the copy bot can never trade on, or net against, another bot's account.
 3. Set `mode: live` in `config.yaml`. Consider smaller `tier_size_pct` / `manual.size_pct` values for the first days.
 4. Don't trade by hand in that subaccount. The bot reconciles its positions against the account and would misread your trades. At startup it warns if the account holds positions it didn't open.

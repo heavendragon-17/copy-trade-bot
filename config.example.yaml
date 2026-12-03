@@ -48,7 +48,7 @@ manual:
   follow_management: true  # obey "stl be", "tp 1/3", "tp 50% r", "full tp", "out đi", "stop nbis"
   tp1_close_fraction: 0.5
   limit_order_ttl_minutes: 240  # limit-zone calls: how long to wait for the price to reach the zone
-  zone_check_seconds: 3         # how often to check the price while waiting (entry is a market order)
+  zone_check_seconds: 3         # how often to check the price while waiting (then entered like any other entry)
   entry_tolerance_pct: 0.3
 
 risk:
@@ -57,9 +57,27 @@ risk:
   max_size_pct_per_trade: 400    # position value, % of equity
   max_total_size_pct: 1200       # all open positions together, % of equity (margin limits it to ~900% at 10x)
   max_loss_pct_per_trade: 12     # shrink a trade if hitting its stop would lose more than this % of equity
-  max_price_deviation_pct: 3   # skip if QFEX price is this far from the signal's price
+  max_price_deviation_pct: 3   # skip if QFEX is this far from the signal's price either way (probably the wrong symbol)
+  max_chase_pct: 1             # market entries: skip once the price has run this far past the signal. null = off
   move_sl_to_entry_after_tp1: true
-# Entries and exits are market orders. Stop-loss / take-profit orders on QFEX also execute at market.
+
+# How orders are sent. Entries and exits take liquidity right away, but as limit orders priced off
+# the live order book, so they never sweep a thin book. Every order goes to fills_log with its slippage.
+execution:
+  max_slippage_bps: 10       # limit price this far past the best bid/ask (10 bp = 0.10%)
+  max_spread_bps: 50         # entries skip a book whose bid/ask spread is wider than this
+  retries: 2                 # what the book couldn't fill within the limit is retried on a fresh book...
+  retry_seconds: 1           # ...this long later
+  exit_market_fallback: true # exits finish with a plain market order rather than stay open
+  fills_log: data/fills.csv  # book at send time, fill price, slippage vs mid and vs the signal
+  patient_close_seconds: 45  # /close without "now": rest at the best price this long, then at market
+  requote_seconds: 3
+# QFEX's stop-loss and take-profit orders still execute at market when triggered.
+
+# Your own Telegram bot for the reports and for commands (/pos, /close). Make it with @BotFather
+# and put its token in .env (CONTROL_BOT_TOKEN). Without a token, reports go to Saved Messages.
+control:
+  owner_id:                  # who may command it. Empty = the Telegram account the copy bot logs in as
 
 # Signal ticker -> QFEX symbol where the names differ. Others map to TICKER-USD.
 # Set a ticker to null to never trade it.

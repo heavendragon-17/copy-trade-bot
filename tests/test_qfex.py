@@ -81,6 +81,35 @@ async def test_market_partial_from_quantity_remaining():
     await ex.http.aclose()
 
 
+async def test_capped_ioc_resting_limit_and_cancel():
+    def responder(msg):
+        t, p = msg["type"], msg["params"]
+        if t == "add_order" and p["order_time_in_force"] == "IOC":
+            return [{"order_response": {"order_id": "o3", "client_order_id": p["client_order_id"], "status": "IOC_CANCELLED",
+                                        "quantity": p["quantity"], "quantity_remaining": 1.0}},
+                    {"fill_response": {"trade_id": "t3", "order_id": "o3", "price": 100.05, "quantity": 1.0}}]
+        if t == "add_order":
+            return [{"order_response": {"order_id": "o4", "client_order_id": p["client_order_id"], "status": "ACK"}},
+                    {"fill_response": {"trade_id": "t4", "order_id": "o4", "price": 100.09, "quantity": 0.5}}]
+        if t == "cancel_order":
+            return [{"order_response": {"order_id": p["order_id"], "status": "CANCELLED"}}]
+        return []
+
+    ex, ws = make(responder)
+    fill = await ex.limit_ioc("SOXL-USD", "BUY", 2.0, 100.1, reduce_only=False)
+    p = ws.sent[0]["params"]
+    assert (p["order_type"], p["order_time_in_force"], p["price"]) == ("LIMIT", "IOC", 100.1)
+    assert (fill.qty, fill.avg_price) == (pytest.approx(1.0), pytest.approx(100.05))
+    oid = await ex.place_limit("SOXL-USD", "SELL", 3.0, 100.09, reduce_only=True)
+    p = ws.sent[1]["params"]
+    assert oid == "o4" and (p["order_type"], p["order_time_in_force"], p["reduce_only"]) == ("LIMIT", "GTC", True)
+    await asyncio.sleep(0.01)
+    assert await ex.order_fill("o4") == (pytest.approx(0.5), pytest.approx(100.09))
+    assert await ex.cancel("SOXL-USD", "o4") is True
+    assert ws.sent[2] == {"type": "cancel_order", "params": {"order_id": "o4", "symbol": "SOXL-USD", "cancel_order_id_type": "order_id"}}
+    await ex.http.aclose()
+
+
 async def test_stop_place_modify_cancel():
     def responder(msg):
         t, p = msg["type"], msg["params"]

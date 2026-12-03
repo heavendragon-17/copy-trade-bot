@@ -78,8 +78,23 @@ async def run(cfg: Config) -> None:
     book = SymbolBook(await public.refdata(), cfg.symbols)
     ex = await make_exchange(cfg, public)
     router = Router(cfg, book.known_tickers())
-    notify = (lambda text: client.send_message("me", text)) if cfg.telegram.notify_saved_messages else None
+
+    async def saved_messages(text: str, buttons=None) -> None:
+        await client.send_message("me", text, link_preview=False)
+
+    control = None
+    if cfg.control.bot_token:
+        from .control import ControlBot
+
+        owner = cfg.control.owner_id or (await client.get_me()).id
+        control = ControlBot(cfg, owner, fallback=saved_messages if cfg.telegram.notify_saved_messages else None)
+        log.info("Control bot @%s started; it obeys Telegram user %s", await control.start(), owner)
+        notify = control.notify
+    else:
+        notify = saved_messages if cfg.telegram.notify_saved_messages else None
     trader = Trader(cfg, ex, book, StateStore(cfg.state_file), notify)
+    if control:
+        control.trader = trader
 
     if cfg.live:
         foreign = sorted(set(await ex.positions()) - set(trader.positions))
@@ -88,13 +103,14 @@ async def run(cfg: Config) -> None:
                        f"{', '.join(foreign)}. Is qfex.account_id the copy bot's own subaccount? It will not touch them.")
             log.warning(warning)
             if notify:
-                await notify(warning)
+                await notify(warning, None)
 
     mode = "LIVE TRADING" if cfg.live else "DRY RUN (no real orders)"
     log.info("Listening to %s topic %s · %s · tracking %d open bot position(s)",
              cfg.telegram.chat, cfg.telegram.topic_id, mode, len(trader.positions))
     if notify:
-        await notify(f"🤖 Copy bot started · {mode} · watching {cfg.telegram.chat} topic {cfg.telegram.topic_id}")
+        await notify(f"🤖 Copy bot started · {mode} · watching {cfg.telegram.chat} topic {cfg.telegram.topic_id}"
+                     + (" · /pos and /close work here" if control else ""), None)
 
     @client.on(events.NewMessage(chats=chat))
     async def on_message(event) -> None:
@@ -135,5 +151,7 @@ async def run(cfg: Config) -> None:
     finally:
         for task in tasks:
             task.cancel()
+        if control:
+            await control.stop()
         await ex.close()
         await public.close()

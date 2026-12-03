@@ -4,21 +4,38 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .config import Config
-from .exchange.base import Exchange
+from .exchange.base import Book, Exchange
+from .execution import ExecResult, Executor, FillLog
 from .models import Action, ClosePosition, ManagePosition, OpenPosition, ResizePosition, Skipped
 from .state import Position, StateStore, TpOrder
 from .symbols import SymbolBook, SymbolInfo
 
 log = logging.getLogger(__name__)
 
-Notify = Callable[[str], Awaitable[object]]
+# Buttons shown under a report: rows of (label, callback data). Only the control bot draws them.
+Buttons = list[list[tuple[str, str]]]
+Notify = Callable[[str, Buttons | None], Awaitable[object]]
 
 MAX_STOP_DISTANCE = 0.25  # a stop further than 25% from price is assumed to be for another symbol
 # Order statuses meaning "gone without filling" (e.g. cancelled by hand or by another connection).
 DEAD_STATUSES = {"CANCELLED", "CANCELLED_STP", "EXPIRED", "REJECTED"}
+
+
+@dataclass
+class _CloseJob:
+    """A patient /close in progress (it runs without holding the trader lock)."""
+
+    hurry: bool = False  # take the rest at market now
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def close_data(pos: Position, pct: int, now: bool) -> str:
+    """Callback data of a Close button: c|SYMBOL|PCT|n(ow) or p(atient)|opened_at."""
+    return f"c|{pos.symbol}|{pct}|{'n' if now else 'p'}|{int(pos.opened_at)}"
 
 
 class Trader:
@@ -30,6 +47,9 @@ class Trader:
         self.store = store
         self.notify = notify
         self.positions: dict[str, Position] = store.load()
+        self.exec = Executor(exchange, cfg.execution)
+        self.fills = FillLog(cfg.execution.fills_log or None)
+        self._closing: dict[str, _CloseJob] = {}
         self._leverage_set: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._prices: dict[str, float] = {}
@@ -70,6 +90,13 @@ class Trader:
                 log.exception("Failed to handle %s", a)
 
     async def _dispatch(self, a: Action) -> None:
+        if not isinstance(a, Skipped):
+            info = self._info(a.ticker)
+            job = self._closing.get(info.symbol) if info else None
+            if job:  # a patient /close is working this symbol: finish it at market, then handle this
+                job.hurry = True
+                asyncio.create_task(self._after_close(job, a))
+                return
         if isinstance(a, Skipped):
             log.info("Skip #%s: %s", a.msg_id, a.reason)
         elif isinstance(a, OpenPosition):
@@ -81,15 +108,24 @@ class Trader:
         elif isinstance(a, ManagePosition):
             await self._manage(a)
 
+    async def _after_close(self, job: _CloseJob, a: Action) -> None:
+        await job.done.wait()
+        await self.handle_now(a)
+
     # -- helpers ---------------------------------------------------------------
-    async def _report(self, text: str) -> None:
+    async def _report(self, text: str, buttons: Buttons | None = None) -> None:
         text = self.tag + text
         log.info(text)
         if self.notify:
             try:
-                await self.notify(text)
+                await self.notify(text, buttons)
             except Exception:  # noqa: BLE001
                 log.warning("Could not send notification", exc_info=True)
+
+    @staticmethod
+    def close_buttons(pos: Position) -> Buttons:
+        return [[("Close 50%", close_data(pos, 50, False)), ("Close all", close_data(pos, 100, False)),
+                 ("Close now", close_data(pos, 100, True))]]
 
     async def _skip(self, a: Action, reason: str) -> None:
         await self._report(f"⏭ Not copying #{a.msg_id} ({getattr(a, 'ticker', '')}): {reason}")
@@ -159,16 +195,26 @@ class Trader:
         if len(self.positions) >= self.cfg.risk.max_open_positions:
             return await self._skip(a, f"max_open_positions ({self.cfg.risk.max_open_positions}) reached")
 
-        price = await self._price(info.symbol)
+        is_long = a.side == "long"
+        lev = min(self.cfg.risk.leverage, info.max_leverage)
+        # Everything the order needs, read at once: one round-trip to QFEX instead of four in a row.
+        book, equity, balance, _ = await asyncio.gather(
+            self.exec.book(info.symbol), self.ex.equity(), self.ex.balance(), self._ensure_leverage(info.symbol, lev))
+        price = book.mid if book else await self._price(info.symbol)
         if not price:
             return await self._skip(a, f"no QFEX price for {info.symbol}")
-        is_long = a.side == "long"
         ref = a.ref_price
         if a.entry_low is not None and a.entry_high is not None:
             ref = min(max(price, a.entry_low), a.entry_high)  # nearest point of the entry zone
         if ref and self._deviation_pct(price, ref) > self.cfg.risk.max_price_deviation_pct:
-            return await self._skip(a, f"QFEX {info.symbol} is at {price}, {self._deviation_pct(price, ref):.1f}% from the signal's {ref} "
+            return await self._skip(a, f"QFEX {info.symbol} is at {price:g}, {self._deviation_pct(price, ref):.1f}% from the signal's {ref} "
                                        f"(max {self.cfg.risk.max_price_deviation_pct}%)")
+        chase = self.cfg.risk.max_chase_pct
+        if chase and a.ref_price and a.entry_type != "limit":
+            ran = (price - a.ref_price) / a.ref_price * 100 * (1 if is_long else -1)
+            if ran > chase:
+                return await self._skip(a, f"{info.symbol} already ran {ran:.1f}% past the signal's {a.ref_price:g} "
+                                           f"(now {price:g}; max_chase_pct {chase:g}%)")
 
         # Stop loss
         sl_price, sl_pct = a.stop_loss, a.stop_loss_pct
@@ -191,15 +237,12 @@ class Trader:
 
         # Size: position value as % of account equity. Leverage only decides how much margin it ties up.
         size_pct = self._size_pct(a)
-        equity = await self.ex.equity()
-        lev = min(self.cfg.risk.leverage, info.max_leverage)
         stop_dist = abs(entry_px - sl_price) / entry_px if sl_price is not None else (sl_pct / 100 if sl_pct else None)
-        notional, notes = await self._fit_notional(equity * size_pct / 100, equity, lev, stop_dist)
+        notional, notes = self._fit_notional(equity * size_pct / 100, equity, lev, stop_dist, balance)
         qty = info.floor_qty(notional / entry_px)
         if qty < float(info.min_qty):
             return await self._skip(a, f"size {qty} is below the {info.symbol} minimum {info.min_qty} "
                                        f"(${notional:,.0f} of ${equity:,.0f} equity{'; ' + '; '.join(notes) if notes else ''})")
-        await self._ensure_leverage(info.symbol, lev)
         size_note = (f"${qty * entry_px:,.0f} = {qty * entry_px / equity * 100:.0f}% of ${equity:,.0f} equity, {lev:g}x"
                      + (f" ({'; '.join(notes)})" if notes else ""))
 
@@ -217,28 +260,39 @@ class Trader:
                 f"🕒 WAITING to {a.side.upper()} {info.symbol} {qty:g} at market once it reaches {limit_px} (now {price})"
                 f" · SL {sl_price or f'{sl_pct}%'} · TP {a.take_profits or '-'} · {size_note} · {a.source}{tier} #{a.msg_id}")
 
-        if await self._enter_at_market(pos, qty, price):
+        res = await self._enter(pos, qty, book, a)
+        if res:
             await self._report(
                 f"✅ OPEN {a.side.upper()} {info.symbol} {pos.qty:g} @ {pos.entry_price:g} · {size_note}"
-                f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · {a.source}{tier} #{a.msg_id}")
+                f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · {a.source}{tier} #{a.msg_id}"
+                f"{self._fill_note(res, qty, info)}", self.close_buttons(pos))
 
-    async def _enter_at_market(self, pos: Position, qty: float, price: float) -> bool:
-        """Market entry, then the protective stop and take-profit orders. False if nothing filled."""
-        fill = await self.ex.market(pos.symbol, pos.entry_side, qty, reduce_only=False, ref_price=price)
-        if fill.qty <= 0:
-            await self._report(f"⏭ {pos.symbol} market entry not filled ({fill.status}) · #{pos.msg_id}")
+    def _fill_note(self, res: ExecResult, wanted: float, info: SymbolInfo) -> str:
+        note = res.note()
+        out = f" · {note}" if note else ""
+        if wanted - res.qty > info.half_lot:
+            out += f" · ⚠️ filled {res.qty:g} of {wanted:g}: the book had no more within {self.cfg.execution.max_slippage_bps:g} bp"
+        return out
+
+    async def _enter(self, pos: Position, qty: float, book: Book | None, signal: OpenPosition | None) -> ExecResult | None:
+        """Capped taker entry, then the protective stop and take-profit orders. None if nothing filled."""
+        info = self.book.by_symbol[pos.symbol]
+        zone = pos.pending_price
+        res = await self.exec.take(info, pos.entry_side, qty, reduce_only=False, finish_at_market=False, book=book)
+        self.fills.write(pos.symbol, res, "zone entry" if zone is not None else "open", pos.msg_id,
+                         signal.ref_price if signal else zone, signal.at if signal else None)
+        if res.qty <= 0:
+            why = (f"nothing on the book within {self.cfg.execution.max_slippage_bps:g} bp of the best price"
+                   if res.status.startswith("IOC") else res.status)
+            await self._report(f"⏭ {pos.symbol} entry not filled ({why}) · #{pos.msg_id}")
             self.positions.pop(pos.symbol, None)
             self._save()
-            return False
-        pos.qty = pos.orig_qty = fill.qty
-        pos.entry_price = fill.avg_price
-        pos.margin = fill.qty * fill.avg_price / pos.leverage
-        zone = pos.pending_price
+            return None
+        pos.qty = pos.orig_qty = res.qty
+        pos.entry_price = res.avg_price
+        pos.margin = res.qty * res.avg_price / pos.leverage
         pos.pending_price = pos.pending_expires = None
         pos.pending_qty = 0.0
-        slip = self._deviation_pct(fill.avg_price, price)
-        if slip > self.cfg.risk.max_price_deviation_pct:
-            await self._report(f"⚠️ {pos.symbol} market entry filled at {fill.avg_price:g}, {slip:.1f}% from {price:g} (thin book?)")
         self._apply_sl_pct(pos)
         pos.tp_prices = [tp for tp in pos.tp_prices if self._valid_tp(pos.is_long, tp, pos.entry_price)]
         self.positions[pos.symbol] = pos
@@ -246,8 +300,9 @@ class Trader:
         await self._sync_orders(pos, place_tps=True)
         if zone is not None:
             await self._report(f"✅ OPEN {pos.side.upper()} {pos.symbol} {pos.qty:g} @ {pos.entry_price:g} (zone {zone:g} reached)"
-                               f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · #{pos.msg_id}")
-        return True
+                               f" · SL {pos.sl_price if pos.sl_price else '-'} · TP {pos.tp_prices or '-'} · #{pos.msg_id}"
+                               f"{self._fill_note(res, qty, info)}", self.close_buttons(pos))
+        return res
 
     # -- limit-zone calls: watch the price, enter at market -------------------
     def _has_waiting(self) -> bool:
@@ -283,7 +338,7 @@ class Trader:
                 self._save()
                 await self._report(f"⏭ {pos.symbol} reached the zone but {price:g} is already past the stop {pos.sl_price:g}; dropped")
                 continue
-            await self._enter_at_market(pos, pos.pending_qty, price)
+            await self._enter(pos, pos.pending_qty, None, None)
 
     def _size_pct(self, a: OpenPosition) -> float:
         """Position value per trade, % of equity."""
@@ -298,8 +353,8 @@ class Trader:
     def _notional(pos: Position) -> float:
         return (pos.qty if pos.qty > 0 else pos.pending_qty) * pos.entry_price
 
-    async def _fit_notional(self, notional: float, equity: float, lev: float,
-                            stop_dist: float | None) -> tuple[float, list[str]]:
+    def _fit_notional(self, notional: float, equity: float, lev: float, stop_dist: float | None,
+                      balance: float) -> tuple[float, list[str]]:
         """Shrink a wanted position value to the risk caps and the margin available."""
         r = self.cfg.risk
         notes: list[str] = []
@@ -312,7 +367,7 @@ class Trader:
         if notional > room:
             notional = max(room, 0.0)
             notes.append(f"max_total_size_pct {r.max_total_size_pct:g}% reached")
-        by_margin = await self.ex.balance() * 0.9 * lev
+        by_margin = balance * 0.9 * lev
         if notional > by_margin:
             notional = by_margin
             notes.append("limited by available margin")
@@ -336,7 +391,7 @@ class Trader:
             return await self._report(f"❌ Dropped the waiting {pos.symbol} entry ({a.note or a.source} #{a.msg_id})")
         if not await self._refresh_from_exchange(pos, f"before {a.note or 'the close signal'} #{a.msg_id}; nothing left to close"):
             return
-        await self._reduce(pos, pos.qty, f"{a.note or 'close'} #{a.msg_id}")
+        await self._reduce(pos, pos.qty, f"{a.note or 'close'} #{a.msg_id}", a)
 
     async def _refresh_from_exchange(self, pos: Position, context: str) -> bool:
         """Bring pos.qty in line with what is actually open on QFEX before acting on it.
@@ -381,23 +436,38 @@ class Trader:
         await self._sync_orders(pos)
         return True
 
-    async def _reduce(self, pos: Position, qty: float, reason: str) -> None:
+    def _close_qty(self, pos: Position, qty: float) -> float:
         info = self.book.by_symbol[pos.symbol]
         qty = info.floor_qty(min(qty, pos.qty))
         if pos.qty - qty < float(info.min_qty):
             qty = pos.qty  # do not leave a remainder too small to trade
+        return qty
+
+    async def _reduce(self, pos: Position, qty: float, reason: str, signal: Action | None = None) -> None:
+        info = self.book.by_symbol[pos.symbol]
+        qty = self._close_qty(pos, qty)
         if qty <= 0:
             return
-        price = await self._price(pos.symbol) or pos.entry_price
-        fill = await self.ex.market(pos.symbol, pos.exit_side, qty, reduce_only=True, ref_price=price)
-        if fill.qty <= 0:
-            return await self._report(f"⚠️ Could not close {qty:g} {pos.symbol} ({fill.status}); it is still open, check qfex.com")
-        pnl = (fill.avg_price - pos.entry_price) * fill.qty * (1 if pos.is_long else -1)
-        pos.qty = max(0.0, pos.qty - fill.qty)
-        pos.closed_qty += fill.qty
+        res = await self.exec.take(info, pos.exit_side, qty, reduce_only=True,
+                                   finish_at_market=self.cfg.execution.exit_market_fallback, ref_price=pos.entry_price)
+        self.fills.write(pos.symbol, res, "close", getattr(signal, "msg_id", None), getattr(signal, "ref_price", None),
+                         getattr(signal, "at", None))
+        await self._book_exit(pos, res, reason)
+
+    async def _book_exit(self, pos: Position, res: ExecResult, reason: str) -> None:
+        """Record a closing fill: size, PnL report, then cancel or shrink the stop / take-profit orders."""
+        info = self.book.by_symbol[pos.symbol]
+        if res.qty <= 0:
+            return await self._report(f"⚠️ Could not close {res.wanted:g} {pos.symbol} ({res.status}); it is still open, check qfex.com")
+        pnl = (res.avg_price - pos.entry_price) * res.qty * (1 if pos.is_long else -1)
+        pos.qty = max(0.0, pos.qty - res.qty)
+        pos.closed_qty += res.qty
         done = pos.qty <= info.half_lot
-        await self._report(f"{'🏁 CLOSED' if done else '💰 PARTIAL'} {pos.symbol} {fill.qty:g} @ {fill.avg_price:g} "
-                           f"(entry {pos.entry_price:g}, PnL ${pnl:+,.2f}) · {reason}")
+        short = f" · ⚠️ only {res.qty:g} of {res.wanted:g} closed" if res.wanted - res.qty > info.half_lot else ""
+        note = res.note()
+        await self._report(f"{'🏁 CLOSED' if done else '💰 PARTIAL'} {pos.symbol} {res.qty:g} @ {res.avg_price:g} "
+                           f"(entry {pos.entry_price:g}, PnL ${pnl:+,.2f}) · {reason}{' · ' + note if note else ''}{short}",
+                           None if done else self.close_buttons(pos))
         if done:
             await self._cleanup(pos)
         else:
@@ -423,32 +493,34 @@ class Trader:
         info = self.book.by_symbol[pos.symbol]
         if a.to_pct < a.from_pct:
             frac = 1 - a.to_pct / a.from_pct
-            return await self._reduce(pos, pos.qty * frac, f"STOCK bot reduce {a.from_pct}%→{a.to_pct}% #{a.msg_id}")
-        price = await self._price(pos.symbol)
+            return await self._reduce(pos, pos.qty * frac, f"STOCK bot reduce {a.from_pct}%→{a.to_pct}% #{a.msg_id}", a)
+        book, equity, balance = await asyncio.gather(self.exec.book(pos.symbol), self.ex.equity(), self.ex.balance())
+        price = book.mid if book else await self._price(pos.symbol)
         if not price:
             return
         # Scale the position like the signal does (1.7% → 5.0% = ×2.9), within the per-trade cap.
-        equity = await self.ex.equity()
         current = pos.qty * price
         target = min(current * a.to_pct / a.from_pct, equity * self.cfg.risk.max_size_pct_per_trade / 100)
         stop_dist = abs(price - pos.sl_price) / price if pos.sl_price else None
-        add, notes = await self._fit_notional(max(0.0, target - current), equity, pos.leverage, None)
+        add, notes = self._fit_notional(max(0.0, target - current), equity, pos.leverage, None, balance)
         if stop_dist and self.cfg.risk.max_loss_pct_per_trade:
             add = min(add, max(0.0, equity * self.cfg.risk.max_loss_pct_per_trade / 100 / stop_dist - current))
         qty = info.floor_qty(add / price)
         if qty < float(info.min_qty):
             return await self._skip(a, f"increase {a.from_pct}%→{a.to_pct}% too small to trade, or already at the size caps "
                                        f"{'; '.join(notes)}".rstrip())
-        fill = await self.ex.market(pos.symbol, pos.entry_side, qty, reduce_only=False, ref_price=price)
-        if fill.qty <= 0:
-            return await self._skip(a, f"add order not filled ({fill.status})")
-        pos.entry_price = (pos.entry_price * pos.qty + fill.avg_price * fill.qty) / (pos.qty + fill.qty)
-        pos.qty += fill.qty
-        pos.orig_qty += fill.qty
-        pos.margin += fill.qty * fill.avg_price / pos.leverage
+        res = await self.exec.take(info, pos.entry_side, qty, reduce_only=False, finish_at_market=False, book=book)
+        self.fills.write(pos.symbol, res, "add", a.msg_id, a.ref_price, a.at)
+        if res.qty <= 0:
+            return await self._skip(a, f"add order not filled ({res.status})")
+        pos.entry_price = (pos.entry_price * pos.qty + res.avg_price * res.qty) / (pos.qty + res.qty)
+        pos.qty += res.qty
+        pos.orig_qty += res.qty
+        pos.margin += res.qty * res.avg_price / pos.leverage
         self._save()
         await self._sync_orders(pos)
-        await self._report(f"➕ ADD {pos.symbol} {fill.qty:g} @ {fill.avg_price:g} → {pos.qty:g} total · STOCK bot {a.from_pct}%→{a.to_pct}% #{a.msg_id}")
+        await self._report(f"➕ ADD {pos.symbol} {res.qty:g} @ {res.avg_price:g} → {pos.qty:g} total · STOCK bot "
+                           f"{a.from_pct}%→{a.to_pct}% #{a.msg_id}{self._fill_note(res, qty, info)}", self.close_buttons(pos))
 
     # -- caller follow-ups ------------------------------------------------------
     async def _manage(self, a: ManagePosition) -> None:
@@ -464,7 +536,7 @@ class Trader:
             frac = a.close_fraction or self.cfg.manual.tp1_close_fraction
             to_close = frac * pos.orig_qty - pos.closed_qty
             if to_close > self.book.by_symbol[pos.symbol].half_lot:
-                await self._reduce(pos, to_close, f"caller took {frac:.0%} profit #{a.msg_id}")
+                await self._reduce(pos, to_close, f"caller took {frac:.0%} profit #{a.msg_id}", a)
                 if pos.symbol not in self.positions:
                     return
             else:
@@ -583,8 +655,8 @@ class Trader:
             await self._check_triggers()  # also runs every zone_check_seconds from the app
         actual = await self.ex.positions()
         for pos in list(self.positions.values()):
-            if pos.waiting:
-                continue  # no order on QFEX yet
+            if pos.waiting or pos.symbol in self._closing:
+                continue  # no order on QFEX yet / a /close is working it and books the result itself
             info = self.book.by_symbol[pos.symbol]
             held = abs(actual.get(pos.symbol, 0.0))
 
@@ -602,3 +674,90 @@ class Trader:
             if pos.sl_price is not None and not pos.sl_id:
                 await self._sync_orders(pos)  # (re)place a missing stop
         self._save()
+
+    # -- commands from the control bot -------------------------------------------
+    async def close_command(self, symbol: str | None, pct: float, now: bool, opened_at: int | None = None) -> None:
+        """/close: `pct` % of one position (symbol) or of every position (None).
+
+        Patient (now=False): rest at the best price for patient_close_seconds, then take the rest.
+        Now: capped taker orders, finished at market.
+        """
+        targets = [symbol] if symbol else list(self.positions)
+        if not targets:
+            return await self._report("ℹ️ The bot has no open positions.")
+
+        async def one(sym: str) -> None:
+            try:
+                await self._manual_close(sym, pct, now, opened_at)
+            except Exception:  # noqa: BLE001
+                log.exception("/close %s failed", sym)
+                await self._report(f"⚠️ /close {sym} failed; see the log and check qfex.com")
+
+        await asyncio.gather(*(one(s) for s in targets))
+
+    async def _manual_close(self, symbol: str, pct: float, now: bool, opened_at: int | None) -> None:
+        secs = self.cfg.execution.patient_close_seconds
+        async with self._lock:
+            pos = self.positions.get(symbol)
+            if not pos or (opened_at and int(pos.opened_at) != opened_at):
+                return await self._report(f"ℹ️ No bot position in {symbol} to close (already closed?)")
+            job = self._closing.get(symbol)
+            if job:
+                if now and not job.hurry:
+                    job.hurry = True
+                    return await self._report(f"⏩ Finishing the {symbol} close at market now")
+                return await self._report(f"ℹ️ Already closing {symbol}")
+            if pos.waiting:
+                await self._cleanup(pos)
+                return await self._report(f"❌ Dropped the waiting {symbol} entry (/close)")
+            if not await self._refresh_from_exchange(pos, "before /close"):
+                return
+            info = self.book.by_symbol[symbol]
+            qty = self._close_qty(pos, pos.qty * pct / 100)
+            if qty <= 0:
+                return await self._report(f"ℹ️ {pct:g}% of {symbol} is below the minimum order size")
+            if now or secs <= 0:
+                res = await self.exec.take(info, pos.exit_side, qty, reduce_only=True, finish_at_market=True,
+                                           ref_price=pos.entry_price)
+                self.fills.write(symbol, res, "/close now")
+                return await self._book_exit(pos, res, "/close now")
+            job = self._closing[symbol] = _CloseJob()
+            await self._report(f"⏳ Closing {qty:g} {symbol} at the best price for up to {secs:g}s, then at market. "
+                               f"Tap Close now to hurry.", [[("Close now", close_data(pos, int(pct), True))]])
+        res: ExecResult | None = None
+        try:
+            res = await self.exec.patient(info, pos.exit_side, qty, True, seconds=secs, hurry=lambda: job.hurry)
+        finally:
+            async with self._lock:
+                self._closing.pop(symbol, None)
+                try:
+                    if res is not None:
+                        self.fills.write(symbol, res, "/close")
+                        if self.positions.get(symbol) is pos:
+                            await self._book_exit(pos, res, "/close" + (" (hurried)" if job.hurry else ""))
+                finally:
+                    job.done.set()
+
+    async def summary(self) -> tuple[str, Buttons]:
+        """/pos: the bot's positions with live PnL, and Close buttons per position."""
+        if not self.positions:
+            return self.tag + "No open bot positions.", []
+        self._prices_at = 0
+        lines = [f"{self.tag}Equity ${await self.ex.equity():,.2f}"]
+        rows: Buttons = []
+        for pos in self.positions.values():
+            name = self.book.by_symbol[pos.symbol].base or pos.symbol
+            if pos.waiting:
+                left = (pos.pending_expires - time.time()) / 60 if pos.pending_expires else 0
+                lines.append(f"🕒 {pos.symbol} {pos.side.upper()} {pos.pending_qty:g} waiting for {pos.pending_price:g} "
+                             f"({left:.0f} min left) · SL {pos.sl_price or '-'}")
+                rows.append([(f"Drop {name}", close_data(pos, 100, True))])
+                continue
+            px = await self._price(pos.symbol) or pos.entry_price
+            pnl = (px - pos.entry_price) * pos.qty * (1 if pos.is_long else -1)
+            busy = " · ⏳ closing" if pos.symbol in self._closing else ""
+            lines.append(f"{'🟢' if pos.is_long else '🔴'} {pos.symbol} {pos.side.upper()} {pos.qty:g} @ {pos.entry_price:g} "
+                         f"· now {px:g} · PnL ${pnl:+,.2f} · SL {pos.sl_price or '-'} · TP {[t.price for t in pos.tps] or '-'}{busy}")
+            rows.append([(f"{name} 50%", close_data(pos, 50, False)), (f"{name} all", close_data(pos, 100, False)),
+                         (f"{name} now", close_data(pos, 100, True))])
+        return "\n".join(lines), rows

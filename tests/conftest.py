@@ -47,4 +47,8 @@ def cfg() -> Config:
     c = Config()
     c.state_file = ""
     c.telegram.notify_saved_messages = False
+    c.execution.fills_log = ""
+    c.execution.retry_seconds = 0
+    c.execution.patient_close_seconds = 0.3
+    c.execution.requote_seconds = 0.05
     return c

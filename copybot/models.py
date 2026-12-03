@@ -40,6 +40,7 @@ class OpenPosition:
     small: bool = False  # caller said "vol nhỏ" / "nhẹ"
     tier: str | None = None  # STOCK bot strength tier, normalized ("manh", "yeu", "cao", "tham_do")
     note: str = ""
+    at: datetime | None = None  # when the signal was posted (set by the router)
 
 
 @dataclass
@@ -53,6 +54,7 @@ class ClosePosition:
     ref_price: float | None = None
     note: str = ""
     candidates: list[str] = field(default_factory=list)  # recent symbols, when ticker was implied
+    at: datetime | None = None
 
 
 @dataclass
@@ -66,6 +68,7 @@ class ResizePosition:
     to_pct: float
     msg_id: int
     ref_price: float | None = None
+    at: datetime | None = None
 
 
 @dataclass
@@ -83,6 +86,7 @@ class ManagePosition:
     close_fraction: float | None = None  # cumulative fraction of the position to have closed
     note: str = ""
     candidates: list[str] = field(default_factory=list)  # recent symbols, when ticker was implied
+    at: datetime | None = None
 
 
 @dataclass

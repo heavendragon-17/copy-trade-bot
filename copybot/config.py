@@ -75,8 +75,32 @@ class RiskCfg:
     max_size_pct_per_trade: float = 400.0  # position value, % of equity
     max_total_size_pct: float = 1200.0  # all open positions together, % of equity
     max_loss_pct_per_trade: float | None = 12.0  # shrink a trade whose stop would lose more than this % of equity
-    max_price_deviation_pct: float = 3.0
+    max_price_deviation_pct: float = 3.0  # QFEX this far from the signal's price either way: wrong symbol, skip
+    max_chase_pct: float | None = 1.0  # market entries: skip once the price has already run this far past the signal
     move_sl_to_entry_after_tp1: bool = True
+
+
+@dataclass
+class ExecutionCfg:
+    # Entries and exits take liquidity with limit orders priced this far past the best bid/ask, so
+    # they never sweep into a thin book. Unfilled size is retried on a fresh book.
+    max_slippage_bps: float = 10.0
+    max_spread_bps: float | None = 50.0  # entries skip a book whose bid/ask spread is wider than this
+    retries: int = 2
+    retry_seconds: float = 1.0
+    exit_market_fallback: bool = True  # exits finish with a plain market order rather than stay open
+    fills_log: str = "data/fills.csv"  # one row per order: book at send time, fill price, slippage
+    patient_close_seconds: float = 45.0  # /close without "now": rest at the best price this long, then take the rest
+    requote_seconds: float = 3.0
+
+
+@dataclass
+class ControlCfg:
+    """Your own Telegram bot (made with @BotFather): commands, and the bot's reports."""
+
+    session: str = "data/controlbot"
+    owner_id: int | None = None  # who may command it; default: the Telegram account the copy bot logs in as
+    bot_token: str | None = None  # from .env (CONTROL_BOT_TOKEN)
 
 
 @dataclass
@@ -91,6 +115,8 @@ class Config:
     stock_bot: StockBotCfg = field(default_factory=StockBotCfg)
     manual: ManualCfg = field(default_factory=ManualCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
+    execution: ExecutionCfg = field(default_factory=ExecutionCfg)
+    control: ControlCfg = field(default_factory=ControlCfg)
     # Signal ticker -> QFEX symbol, for names that differ. Others map to TICKER-USD.
     symbols: dict[str, str | None] = field(default_factory=lambda: {
         "XYZ100": "US100-USD", "SP500": "US500-USD", "ANT": "ANTHROPIC-USD",
@@ -135,4 +161,5 @@ def load(path: str | Path = "config.yaml", env_file: str | Path = ".env") -> Con
     cfg.telegram.api_hash = os.environ.get("TG_API_HASH") or None
     cfg.qfex.public_key = os.environ.get("QFEX_PUBLIC_KEY") or None
     cfg.qfex.secret_key = os.environ.get("QFEX_SECRET_KEY") or None
+    cfg.control.bot_token = os.environ.get("CONTROL_BOT_TOKEN") or None
     return cfg

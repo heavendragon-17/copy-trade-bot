@@ -16,9 +16,13 @@ from .conftest import REFDATA
 class FakePublic:
     def __init__(self, prices):
         self.prices = dict(prices)
+        self.books: dict = {}  # symbol -> Book; without one, the paper exchange fills at the last price
 
     async def last_prices(self):
         return dict(self.prices)
+
+    async def orderbook(self, symbol):
+        return self.books.get(symbol)
 
 
 class Rig:
@@ -28,9 +32,11 @@ class Rig:
         self.book = SymbolBook(REFDATA, cfg.symbols)
         self.router = Router(cfg, self.book.known_tickers())
         self.reports: list[str] = []
+        self.buttons: list = []
 
-        async def notify(text):
+        async def notify(text, buttons=None):
             self.reports.append(text)
+            self.buttons.append(buttons)
 
         self.trader = Trader(cfg, self.ex, self.book, StateStore(None), notify)
 

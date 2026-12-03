@@ -102,6 +102,16 @@ async def cmd_check(cfg: config_mod.Config) -> None:
     async for m in client.iter_messages(chat, reply_to=cfg.telegram.topic_id, limit=5):
         msg = await to_chat_message(m)
         print(f"  #{msg.id} [{msg.sender_id} {msg.sender_name}] {msg.text[:80]!r}")
+
+    if cfg.control.bot_token:
+        from .control import ControlBot
+        owner = cfg.control.owner_id or me.id
+        bot = ControlBot(cfg, owner)
+        name = await bot.start()
+        print(f"Control bot OK: @{name}, obeys Telegram user {owner}. Open it in Telegram and press Start.")
+        await bot.stop()
+    else:
+        print("Control bot not set up (CONTROL_BOT_TOKEN in .env) - reports go to Saved Messages")
     await client.disconnect()
     await public.close()
 
