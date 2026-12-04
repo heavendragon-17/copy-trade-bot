@@ -107,6 +107,20 @@ async def test_manual_call_tp_partial_and_breakeven(cfg, clock):
     assert "MSTR-USD" not in rig.trader.positions and not rig.ex.stops
 
 
+async def test_stop_moved_to_entry_is_on_the_tick(cfg, clock):
+    """Seen live on NET: the entry was an average fill (372.2617185...), QFEX rejected that as a stop
+    price, and the old stop had already been cancelled, so the position had none."""
+    rig = Rig(cfg, {"SOXL-USD": 61.0})
+    await rig.send(clock.bot("🟢 MẠNH | MỞ SHORT SOXL @ 60.92\nVào 2.5% vốn"))
+    pos = rig.trader.positions["SOXL-USD"]
+    pos.entry_price = 60.9617185490095
+    rig.ex.pos["SOXL-USD"]["qty"] *= 0.8  # part of it closed on the exchange
+    rig.price("SOXL-USD", 59.0)  # the short is in profit
+    await rig.poll()
+    assert pos.sl_price == 60.96 and rig.ex.stops[pos.sl_id]["trigger"] == 60.96
+    assert rig.ex.stops[pos.sl_id]["qty"] == pytest.approx(pos.qty)
+
+
 async def test_cumulative_partials_do_not_double_close(cfg, clock):
     rig = Rig(cfg, {"AMD-USD": 580.0})
     await rig.send(clock.bot("🟢 MẠNH ⭐ | MỞ SHORT AMD @ 584.95\nVào 2.1% vốn"))

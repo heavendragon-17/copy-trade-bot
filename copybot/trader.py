@@ -558,8 +558,8 @@ class Trader:
             in_profit = price > pos.entry_price if pos.is_long else price < pos.entry_price
             if not in_profit:
                 await self._skip(a, f"stop to breakeven: {pos.symbol} at {price} is not above/below entry {pos.entry_price}")
-            elif pos.sl_price != pos.entry_price:
-                pos.sl_price = pos.entry_price
+            elif pos.sl_price != self.book.by_symbol[pos.symbol].round_price(pos.entry_price):
+                pos.sl_price = pos.entry_price  # _sync_orders rounds it to the tick
                 await self._sync_orders(pos)
                 await self._report(f"🛡 {pos.symbol} stop loss moved to entry {pos.entry_price:g} · #{a.msg_id}")
 
@@ -585,6 +585,7 @@ class Trader:
 
     async def _set_tp(self, pos: Position, idx: int, price: float) -> None:
         info = self.book.by_symbol[pos.symbol]
+        price = info.round_price(price)
         existing = next((t for t in pos.tps if t.idx == idx), None)
         others = sum(t.qty for t in pos.tps if t is not existing)
         if idx == 1:
@@ -613,6 +614,9 @@ class Trader:
         if pos.qty <= 0:
             return
         if pos.sl_price is not None:
+            # An average fill price (stop moved to entry) or a typed stop need not be on the tick,
+            # and QFEX rejects such a price outright, which would leave the position with no stop.
+            pos.sl_price = info.round_price(pos.sl_price)
             if pos.sl_id:
                 new_id = await self.ex.modify_stop(pos.sl_id, pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
                 if new_id is None:  # modify failed: replace it
@@ -637,6 +641,7 @@ class Trader:
                 plan += [each] * (len(prices) - 2) + [info.floor_qty(rest - each * (len(prices) - 2))]
             for i, (px, q) in enumerate(zip(prices, plan), start=1):
                 if q > 0:
+                    px = info.round_price(px)
                     tp_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "TAKE_PROFIT", q, px)
                     pos.tps.append(TpOrder(idx=i, price=px, qty=q, id=tp_id))
 
