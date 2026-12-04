@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .base import Book, Fill, QfexPublic
+from .base import Book, Fill, QfexPublic, RestingStop
 
 log = logging.getLogger(__name__)
 
@@ -158,7 +158,19 @@ class PaperExchange:
                 o["status"] = "FILLED"
         self._save()
 
+    async def resting_stops(self, symbol: str) -> list[RestingStop]:
+        return [RestingStop(sid, s["side"], s["kind"], s["qty"], s["trigger"])
+                for sid, s in self.stops.items() if s["symbol"] == symbol]
+
     async def place_stop(self, symbol: str, side: str, kind: str, qty: float, trigger: float) -> str | None:
+        if kind == "STOP_LOSS":
+            # Like QFEX: stops can only reduce the position, so a stop loss on top of others that
+            # already cover it is refused.
+            held = abs(self.pos.get(symbol, {}).get("qty", 0.0))
+            others = sum(s["qty"] for s in self.stops.values()
+                         if s["symbol"] == symbol and s["kind"] == kind and s["side"] == side)
+            if others + qty > held + 1e-9:
+                return None
         sid = f"paper-stop-{uuid.uuid4().hex[:12]}"
         self.stops[sid] = {"symbol": symbol, "side": side, "kind": kind, "qty": qty, "trigger": trigger}
         self._save()

@@ -16,6 +16,17 @@ class Fill:
 
 
 @dataclass
+class RestingStop:
+    """A stop-loss or take-profit order waiting on the exchange, whoever placed it."""
+
+    id: str
+    side: str  # BUY | SELL
+    kind: str  # STOP_LOSS | TAKE_PROFIT
+    qty: float
+    trigger: float
+
+
+@dataclass
 class Book:
     """Order book levels as (price, qty), best first. Empty levels are dropped."""
 
@@ -73,6 +84,7 @@ class Exchange(Protocol):
     async def place_stop(self, symbol: str, side: str, kind: str, qty: float, trigger: float) -> str | None: ...
     async def modify_stop(self, stop_id: str, symbol: str, side: str, kind: str, qty: float, trigger: float) -> str | None: ...
     async def cancel_stop(self, stop_id: str) -> bool: ...
+    async def resting_stops(self, symbol: str) -> list[RestingStop]: ...  # all of them, also ones placed outside the bot
     async def tick(self) -> None: ...  # periodic housekeeping (paper fills)
 
 

@@ -72,6 +72,7 @@ A trade is then shrunk if needed, never grown:
 - The QFEX price must be within `max_price_deviation_pct` (3%) of the signal's price. This catches stale signals and symbols that don't match. For example, calls quote SNDK at ~840 while QFEX's SNDK-USD trades at ~87, so those calls are skipped.
 - No chasing: a market entry is skipped if the price has already moved more than `max_chase_pct` (1%) past the signal's price in the trade's direction. A move the other way (a cheaper entry) is fine.
 - Stop loss and take profit are real orders on QFEX, so they still work if the bot is offline.
+- QFEX lets stops cover a position only once. If a stop loss set in the QFEX UI already covers a bot position, QFEX cancels the bot's on arrival; the bot then says so once, leaves that stop in charge, and places its own again if it goes away.
 - At most `max_open_positions` (5) at once.
 - If a stop or take-profit order is cancelled by something other than the bot (by hand, or a cancel-on-disconnect), the bot places it again.
 - Limit-zone calls (`canh limit short 150-151 NVDA`) send nothing to QFEX at first. The bot checks the price every `zone_check_seconds` (3 s) and enters once it reaches the zone. A waiting call is dropped after `limit_order_ttl_minutes`, on a close message, or if the price has already passed the stop when the zone is reached.

@@ -32,6 +32,7 @@ class Position:
     sl_pct: float | None = None  # applied to the fill price once filled
     sl_id: str | None = None
     sl_qty: float = 0.0
+    sl_outside: bool = False  # a stop loss placed outside the bot covers the position; the bot holds its own back
     tp_prices: list[float] = field(default_factory=list)
     tps: list[TpOrder] = field(default_factory=list)
     pending_price: float | None = None  # limit-zone call: enter at market once the price gets here

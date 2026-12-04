@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .config import Config
-from .exchange.base import Book, Exchange
+from .exchange.base import Book, Exchange, RestingStop
 from .execution import ExecResult, Executor, FillLog
 from .models import Action, ClosePosition, ManagePosition, OpenPosition, ResizePosition, Skipped
 from .state import Position, StateStore, TpOrder
@@ -617,17 +617,16 @@ class Trader:
             # An average fill price (stop moved to entry) or a typed stop need not be on the tick,
             # and QFEX rejects such a price outright, which would leave the position with no stop.
             pos.sl_price = info.round_price(pos.sl_price)
-            if pos.sl_id:
-                new_id = await self.ex.modify_stop(pos.sl_id, pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
-                if new_id is None:  # modify failed: replace it
-                    await self.ex.cancel_stop(pos.sl_id)
-                    new_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
-                pos.sl_id = new_id
-            else:
-                pos.sl_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
-            pos.sl_qty = pos.qty
-            if not pos.sl_id:
-                await self._report(f"⚠️ Could not place the stop loss for {pos.symbol}; it will be retried")
+            if pos.sl_outside:
+                # Standing down for a stop placed outside the bot. Unless that stop is seen to be gone
+                # (not merely unreadable), leave it in charge and send nothing.
+                outside = await self._outside_stops(pos)
+                if outside is not None and not self._covered(pos, outside):
+                    pos.sl_outside = False
+                    await self._report(f"⚠️ {pos.symbol}: the stop loss placed outside the bot is gone; "
+                                       f"placing the bot's own at {pos.sl_price:g}")
+            if not pos.sl_outside:
+                await self._place_sl(pos)
 
         if place_tps and pos.tp_prices and not pos.tps:
             # TP1 closes tp1_close_fraction; later TPs split the rest. A single TP leaves the
@@ -662,6 +661,44 @@ class Trader:
                 excess -= tp.qty - new_q
                 tp.qty = new_q
         self._save()
+
+    async def _place_sl(self, pos: Position) -> None:
+        if pos.sl_id:
+            new_id = await self.ex.modify_stop(pos.sl_id, pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+            if new_id is None:  # modify failed: replace it
+                await self.ex.cancel_stop(pos.sl_id)
+                new_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+            pos.sl_id = new_id
+        else:
+            pos.sl_id = await self.ex.place_stop(pos.symbol, pos.exit_side, "STOP_LOSS", pos.qty, pos.sl_price)
+        pos.sl_qty = pos.qty
+        if pos.sl_id:
+            return
+        # QFEX lets stops cover a position only once: with a stop loss from the QFEX UI already on
+        # all of it, ours is cancelled on arrival. Retrying every poll cannot work, and QFEX's docs
+        # allow it to cancel the other stop instead, so stand down and say so once.
+        outside = await self._outside_stops(pos)
+        if outside and self._covered(pos, outside):
+            pos.sl_outside = True
+            theirs = ", ".join(f"{s.qty:g} @ {s.trigger:g}" for s in outside)
+            await self._report(f"🛡 {pos.symbol}: a stop loss placed outside the bot already covers this position ({theirs}), "
+                               f"and QFEX refuses a second one. The bot leaves that stop in charge and will place "
+                               f"its own ({pos.sl_price:g}) if it goes away.")
+        else:
+            await self._report(f"⚠️ Could not place the stop loss for {pos.symbol}; it will be retried")
+
+    async def _outside_stops(self, pos: Position) -> list[RestingStop] | None:
+        """Stop losses on this position's exit side that the bot did not place; None if they cannot be read."""
+        try:
+            stops = await self.ex.resting_stops(pos.symbol)
+        except Exception:  # noqa: BLE001
+            log.warning("Could not list the stop orders on %s", pos.symbol, exc_info=True)
+            return None
+        own = {pos.sl_id} | {t.id for t in pos.tps}
+        return [s for s in stops if s.kind == "STOP_LOSS" and s.side == pos.exit_side and s.id not in own]
+
+    def _covered(self, pos: Position, outside: list[RestingStop]) -> bool:
+        return sum(s.qty for s in outside) >= pos.qty - self.book.by_symbol[pos.symbol].half_lot
 
     # -- periodic reconciliation ------------------------------------------------
     async def _poll(self) -> None:
@@ -774,7 +811,7 @@ class Trader:
             pnl = (px - pos.entry_price) * pos.qty * (1 if pos.is_long else -1)
             busy = " · ⏳ closing" if pos.symbol in self._closing else ""
             lines.append(f"{'🟢' if pos.is_long else '🔴'} {pos.symbol} {pos.side.upper()} {pos.qty:g} @ {pos.entry_price:g} "
-                         f"· now {px:g} · PnL ${pnl:+,.2f} · SL {pos.sl_price or '-'} · TP {[t.price for t in pos.tps] or '-'}{busy}")
+                         f"· now {px:g} · PnL ${pnl:+,.2f} · SL {'placed outside the bot' if pos.sl_outside else pos.sl_price or '-'} · TP {[t.price for t in pos.tps] or '-'}{busy}")
             rows.append([(f"{name} 50%", close_data(pos, 50, False)), (f"{name} all", close_data(pos, 100, False)),
                          (f"{name} now", close_data(pos, 100, True))])
         return "\n".join(lines), rows

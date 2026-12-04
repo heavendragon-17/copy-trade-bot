@@ -61,6 +61,24 @@ async def test_partial_ioc_the_websocket_missed_is_read_from_the_trade_list():
     await ex.http.aclose()
 
 
+async def test_resting_stops_lists_stops_from_any_source():
+    def responder(msg):
+        assert msg["type"] == "get_user_orders" and msg["params"]["symbol"] == "NET-USD"
+        row = lambda **kw: {"status": "ACK", "quantity": 5.979, "quantity_remaining": 5.979, **kw}  # noqa: E731
+        return [{"all_orders_response": {"twaps": [], "orders": [
+            row(symbol="NET-USD", side="BUY", type="STOP_LOSS", price=366.92, order_id="s1", client_order_id="UI-01a2"),
+            row(symbol="NET-USD", side="BUY", type="TAKE_PROFIT", price=351.0, order_id="t1", client_order_id="UI-01a3"),
+            row(symbol="NET-USD", side="SELL", type="LIMIT", price=380.0, order_id="l1"),
+            row(symbol="AAPL-USD", side="SELL", type="STOP_LOSS", price=340.0, order_id="s2"),
+        ]}}]
+
+    ex, _ = make(responder)
+    stops = await ex.resting_stops("NET-USD")
+    assert [(s.id, s.kind, s.side, s.qty, s.trigger) for s in stops] == [
+        ("s1", "STOP_LOSS", "BUY", 5.979, 366.92), ("t1", "TAKE_PROFIT", "BUY", 5.979, 351.0)]
+    await ex.http.aclose()
+
+
 async def test_full_fill_does_not_ask_the_trade_list():
     def responder(msg):
         p = msg["params"]

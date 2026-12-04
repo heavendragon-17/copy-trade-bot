@@ -121,6 +121,40 @@ async def test_stop_moved_to_entry_is_on_the_tick(cfg, clock):
     assert rig.ex.stops[pos.sl_id]["qty"] == pytest.approx(pos.qty)
 
 
+async def test_stands_down_for_a_stop_placed_outside_the_bot(cfg, clock):
+    """Seen live on NET: a stop loss set in the QFEX UI covered the whole position, QFEX cancelled
+    every stop the bot sent, and the bot tried again (and warned) every 20 seconds."""
+    rig = Rig(cfg, {"SOXL-USD": 61.0})
+    await rig.send(clock.bot("🟢 MẠNH | MỞ SHORT SOXL @ 60.92\nVào 2.5% vốn"))
+    pos = rig.trader.positions["SOXL-USD"]
+    del rig.ex.stops[pos.sl_id]  # the bot's stop is gone, and the UI's covers everything
+    pos.sl_id = None
+    rig.ex.stops["ui-stop"] = {"symbol": "SOXL-USD", "side": "BUY", "kind": "STOP_LOSS", "qty": pos.qty, "trigger": 62.0}
+    seen = len(rig.reports)
+    for _ in range(3):
+        await rig.poll()
+    [said] = rig.reports[seen:]  # once, not on every poll
+    assert "placed outside the bot already covers" in said and f"{pos.qty:g} @ 62" in said
+    assert pos.sl_outside and pos.sl_id is None and list(rig.ex.stops) == ["ui-stop"]
+    assert "SL placed outside the bot" in (await rig.trader.summary())[0]
+
+    del rig.ex.stops["ui-stop"]  # cancelled in the UI: the bot's own stop comes back
+    await rig.poll()
+    assert not pos.sl_outside and rig.ex.stops[pos.sl_id]["trigger"] == pos.sl_price
+    assert "is gone" in rig.reports[-1]
+
+
+async def test_keeps_retrying_when_an_outside_stop_covers_only_part(cfg, clock):
+    rig = Rig(cfg, {"SOXL-USD": 61.0})
+    await rig.send(clock.bot("🟢 MẠNH | MỞ SHORT SOXL @ 60.92\nVào 2.5% vốn"))
+    pos = rig.trader.positions["SOXL-USD"]
+    del rig.ex.stops[pos.sl_id]
+    pos.sl_id = None
+    rig.ex.stops["ui-stop"] = {"symbol": "SOXL-USD", "side": "BUY", "kind": "STOP_LOSS", "qty": pos.qty / 2, "trigger": 62.0}
+    await rig.poll()
+    assert not pos.sl_outside and "Could not place the stop loss" in rig.reports[-1]  # half the position has no stop
+
+
 async def test_cumulative_partials_do_not_double_close(cfg, clock):
     rig = Rig(cfg, {"AMD-USD": 580.0})
     await rig.send(clock.bot("🟢 MẠNH ⭐ | MỞ SHORT AMD @ 584.95\nVào 2.1% vốn"))

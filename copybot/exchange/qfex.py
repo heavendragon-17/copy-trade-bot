@@ -27,7 +27,7 @@ import httpx
 import websockets
 
 from ..config import QfexCfg
-from .base import Fill, QfexPublic
+from .base import Fill, QfexPublic, RestingStop
 
 log = logging.getLogger(__name__)
 
@@ -226,6 +226,10 @@ class QfexExchange:
                 self.filled[oid] = self.filled.get(oid, 0.0) + q
                 self._fill_cost[oid] = self._fill_cost.get(oid, 0.0) + q * px
             return
+        if "all_orders_response" in msg:  # the answer to get_user_orders
+            for w in list(self._waiters):
+                w.offer({"all_orders": msg["all_orders_response"] or {}})
+            return
         if "err" in msg or msg.get("type") in ("Err", "error"):
             err = msg.get("err") or msg
             log.warning("QFEX error: %s", err)
@@ -365,6 +369,19 @@ class QfexExchange:
         resp = await self._request({"type": "cancel_stop_order", "params": {"stop_order_id": stop_id}},
                                    match=lambda r: r.get("order_id") == stop_id, final=lambda r: True)
         return bool(resp and resp.get("status") == "CANCELLED")
+
+    async def resting_stops(self, symbol: str) -> list[RestingStop]:
+        """Active stop-loss / take-profit orders on `symbol`, including ones placed from the QFEX UI."""
+        resp = await self._request({"type": "get_user_orders", "params": {"limit": 100, "offset": 0, "symbol": symbol}},
+                                   match=lambda r: "all_orders" in r, final=lambda r: True)
+        if not resp or "all_orders" not in resp:
+            raise QfexError(f"could not list the open orders on {symbol}: {resp}")
+        out = []
+        for o in (resp["all_orders"] or {}).get("orders") or []:
+            if o.get("symbol") == symbol and o.get("type") in ("STOP_LOSS", "TAKE_PROFIT") and o.get("order_id"):
+                out.append(RestingStop(o["order_id"], str(o.get("side")), o["type"],
+                                       float(o.get("quantity_remaining") or o.get("quantity") or 0), float(o.get("price") or 0)))
+        return out
 
     async def tick(self) -> None:
         return None
