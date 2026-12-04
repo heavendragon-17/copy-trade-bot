@@ -96,6 +96,29 @@ def test_bot_open_tier_after_the_price(cfg, clock):
     assert isinstance(o, OpenPosition) and (o.ticker, o.side, o.tier) == ("NET", "short", "cao")
 
 
+def test_bot_tier_found_anywhere_in_capitals():
+    """The label keeps moving, so a tier word in capitals counts wherever it is written."""
+    tier = lambda text: stock_bot.parse(text).tier
+    head = "🟢 MỞ LONG NVDA @ $164.0\n"
+    assert tier(head + "Vốn: 3.0% | 2 ví ($62k)\n⭐ Tín hiệu: MẠNH\n🤖 Tin gửi tự động") == "manh"
+    assert tier(head + "Vốn: 0.6% | 🌊 ~1 ngày | THĂM DÒ ⭐") == "tham_do"
+    assert tier("📊 Xếp hạng: YẾU\n" + head + "Vốn: 0.5%") == "yeu"
+    # In a sentence they are ordinary words ("price is high", "buyers are weak").
+    assert tier(head + "Vốn: 3.0%\n• Giá đang cao hơn giá ví, lực mua yếu, phe short mạnh") is None
+    # "TB" is "average" in the details, a tier only where the tier is written.
+    assert tier(head + "Vốn: 3.0%\n• Giá hiện tại: chênh nhẹ +1.1% so với giá ví (TB 65.10) | Vào TB: $64") is None
+    assert tier("🟡 MỞ LONG NVDA @ $164.0 · TB\nVốn: 1%\n• giá ví (TB 65.10)") == "tb"
+    assert tier(head + "Độ tin cậy: Trung bình · Kiểu: 🌊 Swing\n• giá ví (TB 65.10)") == "tb"
+    # The ticker itself is not a tier.
+    assert tier("🟢 MỞ LONG CAO @ $12.0\nVốn: 1%") is None
+
+
+def test_bot_two_different_tiers_is_no_tier(cfg, clock):
+    s = stock_bot.parse("🟢 MỞ LONG NVDA @ $164.0 · CAO\nVốn: 3.0%\n• Nâng hạng từ YẾU")
+    assert s.tier == "cao+yeu" and s.tier not in cfg.stock_bot.tier_size_pct
+    assert stock_bot.parse("🟢 MỞ LONG NVDA @ $164.0 · CAO\nĐộ tin cậy: CAO\n• Xếp hạng CAO").tier == "cao"
+
+
 def test_bot_exit_dec_2026_format():
     """Exits seen live on 3 Dec: "·" instead of "|", and a "$" before the price."""
     a = stock_bot.parse("⚪ THOÁT · ĐÓNG LONG AAPL @ 348.38\n\n• Kết quả: Lỗ -0.84% (vào 351.34 lúc 03/12 00:30)\n"

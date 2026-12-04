@@ -219,6 +219,9 @@ async def test_stop_far_from_price_is_rejected(cfg, clock):
     ("🔴 YẾU | MỞ SHORT NVDA @ 164.0\nVào 0.9% vốn (1/4 cỡ)", 100),
     ("🟠 THĂM DÒ ⭐ · ⚡ INTRADAY (~20h) | MỞ SHORT NVDA @ 164.0\nSize 0.8% (1/4)", 50),
     ("🟣 SIÊU · ⚡ INTRADAY (~20h) | MỞ LONG NVDA @ 164.0\nSize 1%", 100),  # unknown tier -> size_pct
+    ("🟢 MỞ LONG NVDA @ $164.0 · CAO\nVốn: 3.0% | 2 ví ($62k) | 🌊 ~1.8 ngày", 400),  # tier after the price
+    ("🟢 MỞ LONG NVDA @ $164.0\nVốn: 3.0% | 2 ví ($62k)\n⭐ Tín hiệu: MẠNH", 400),  # tier on a later line
+    ("🟢 MỞ LONG NVDA @ $164.0 · CAO\nVốn: 3.0%\n• Nâng hạng từ YẾU", 100),  # two tiers -> size_pct
 ])
 async def test_size_per_tier(cfg, clock, header, size_pct):
     rig = Rig(cfg, {"NVDA-USD": 164.0})

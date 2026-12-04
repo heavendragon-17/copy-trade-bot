@@ -38,7 +38,7 @@ class OpenPosition:
     take_profits: list[float] = field(default_factory=list)
     size_pct: float | None = None  # % of balance the signal says to use as margin
     small: bool = False  # caller said "vol nhỏ" / "nhẹ"
-    tier: str | None = None  # STOCK bot strength tier, normalized ("manh", "yeu", "cao", "tham_do")
+    tier: str | None = None  # STOCK bot strength tier, normalized ("manh", "yeu", "cao", "tham_do"); "cao+yeu" if it named two
     note: str = ""
     at: datetime | None = None  # when the signal was posted (set by the router)
 

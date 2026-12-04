@@ -20,7 +20,9 @@ The topic has two kinds of signals, and the bot handles both.
 | `🔴 YẾU 🐋 \| TĂNG SHORT NVDA @ 165.01` · `1.7% → 5.0% vốn` | Grows the position by the same ratio, up to `max_size_pct_per_trade`. |
 | `⚪ THOÁT \| ĐÓNG LONG SOXL @ 65.06` | Closes the position. |
 
-Since December 2026 the STOCK bot writes the tier on its own line instead of before a `|`: `🟢 MỞ LONG HOOD @ 68.82` · `Độ tin cậy: CAO · Kiểu: ⚡ Trong ngày`. A day later it moved to the end of the header: `🟢 MỞ SHORT NET @ $373.59 · CAO`. All three formats are read the same way; if no known tier is found, the fill report says so.
+Since December 2026 the STOCK bot writes the tier on its own line instead of before a `|`: `🟢 MỞ LONG HOOD @ 68.82` · `Độ tin cậy: CAO · Kiểu: ⚡ Trong ngày`. A day later it moved to the end of the header: `🟢 MỞ SHORT NET @ $373.59 · CAO`. All three formats are read the same way.
+
+Because the label keeps moving, the tier is not tied to those places: a tier word in capitals (`MẠNH`, `CAO`, `YẾU`, `THĂM DÒ`) counts wherever the message has it. Lower-case "cao", "mạnh", "yếu" in a sentence do not, and `TB` / `TRUNG BÌNH` only count on the header or `Độ tin cậy:` line, since the details use TB for "average price" (`Vào TB: $114.92`). If the message names no known tier, or two different ones, the trade gets `stock_bot.size_pct` and the fill report says so.
 
 Reposts by Trunk or Vinh are ignored as duplicates. The `↗ HIP-3 · Tăng short…` whale alerts are not signals and are ignored.
 

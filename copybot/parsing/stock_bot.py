@@ -52,10 +52,17 @@ _HEADER = re.compile(
     re.M,
 )
 _TIER_LINE = re.compile(r"do tin cay\s*:\s*(?P<tier>[^·\n]*)")  # normalized "Độ tin cậy: CAO · ..."
+_SPACES = re.compile(r"[ \t ]+")
 _SIZE_OPEN = re.compile(rf"(?:Vào\s+|Size\s+|vốn\s*:\s*)(?P<pct>{NUM})\s*%", re.I)  # "đi vốn: 2.0%", "Vốn: 3.0%"
 _SIZE_CHANGE = re.compile(rf"(?P<a>{NUM})\s*%\s*→\s*(?P<b>{NUM})\s*%")
-# Strength labels before the "|", normalized: MẠNH, CAO, TB (trung bình), YẾU, THĂM DÒ.
-_TIER = re.compile(r"\b(tham do|trung binh|manh|cao|tb|yeu)\b")
+# Strength labels, normalized: MẠNH, CAO, TB (trung bình), YẾU, THĂM DÒ. The bot keeps moving the
+# label, so it is looked for in two ways:
+#  - on the header line and the "Độ tin cậy:" line, in any case. "TB" also means "average" there
+#    and below ("Vào TB: $114.92", "(TB 65.10)"), so it does not count when a price follows it.
+#  - anywhere else in the message, but only in capitals and never TB / TRUNG BÌNH: in a sentence
+#    "cao", "mạnh", "yếu" are ordinary words, and a wrong CAO would quadruple a position.
+_TIER = re.compile(r"\b(tham do|manh|cao|yeu|(?:trung binh|tb)(?!\s*:?\s*\$?\d))\b")
+_TIER_CAPS = re.compile(r"\b(THAM DO|MANH|CAO|YEU)\b")
 _TIER_SLUG = {"tham do": "tham_do", "trung binh": "tb"}
 _ACTIONS = {"MỞ": "open", "ĐÓNG": "close", "TĂNG": "increase", "GIẢM": "decrease"}
 
@@ -75,6 +82,30 @@ class BotSignal:
         return (self.action, self.side, self.ticker, round(self.price, 6))
 
 
+def _fold(text: str) -> str:
+    """Strip Vietnamese diacritics like normalize(), but keep the case."""
+    t = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
+    return _SPACES.sub(" ", "".join(ch for ch in t if unicodedata.category(ch) != "Mn"))
+
+
+def _tier(before: str, after: str) -> str | None:
+    """The strength tier named in a message, given the text before the action and after the price.
+
+    One known tier -> its slug. Two different ones -> "cao+yeu", which is in no size table, so the
+    trade gets the default size and the report shows what was read. None known -> the first word(s)
+    of the label where a tier is normally written, so a new label shows in reports too.
+    """
+    line = _TIER_LINE.search(normalize(after))
+    places = [normalize(before.rpartition("\n")[2]), normalize(after.partition("\n")[0]), line["tier"] if line else ""]
+    found = [k[1] for place in places for k in _TIER.finditer(place)]
+    found += [k[1].lower() for k in _TIER_CAPS.finditer(_fold(before + "\n" + after))]
+    if found:
+        return "+".join(dict.fromkeys(_TIER_SLUG.get(t, t) for t in found))
+    words = (re.search(r"[a-z]+(?: [a-z]+)?", part) for place in places for part in place.split("·"))
+    word = next((w for w in words if w), None)
+    return word[0].replace(" ", "_") if word else None
+
+
 def parse(text: str) -> BotSignal | None:
     text = unicodedata.normalize("NFC", text)
     m = _HEADER.search(text)
@@ -84,23 +115,12 @@ def parse(text: str) -> BotSignal | None:
     if price is None:
         return None
     rest = text[m.end():]
-    # The tier has been written in three places: before the action, after the price on the
-    # same line, and on its own "Độ tin cậy:" line. The first that names a known tier wins.
-    line = _TIER_LINE.search(normalize(rest))
-    places = [normalize(m["tier"] or ""), normalize(rest.partition("\n")[0]), line["tier"] if line else ""]
-    known = next((k for k in map(_TIER.search, places) if k), None)
-    if known:
-        tier = _TIER_SLUG.get(known[1], known[1])
-    else:  # a label the bot has not used before: keep its first word(s) so it shows in reports
-        words = (re.search(r"[a-z]+(?: [a-z]+)?", part) for place in places for part in place.split("·"))
-        word = next((w for w in words if w), None)
-        tier = word[0].replace(" ", "_") if word else None
     sig = BotSignal(
         action=_ACTIONS[m["action"]],
         side=m["side"].lower(),
         ticker=m["ticker"].upper(),
         price=price,
-        tier=tier,
+        tier=_tier(text[:m.start("action")], rest),
     )
     if sig.action == "open":
         s = _SIZE_OPEN.search(rest)
