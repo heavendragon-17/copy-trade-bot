@@ -260,6 +260,8 @@ class Trader:
                        opened_at=time.time(), margin=qty * entry_px / lev, leverage=lev,
                        sl_price=sl_price, sl_pct=sl_pct, tp_prices=list(a.take_profits))
         tier = f" {a.tier.upper()}" if a.tier else ""
+        if a.source == "stock_bot" and a.tier not in self.cfg.stock_bot.tier_size_pct:
+            tier += f" ⚠️ tier not recognised, sized at the default {self.cfg.stock_bot.size_pct:g}%"
         if use_limit:
             pos.pending_price, pos.pending_qty = limit_px, qty
             pos.pending_expires = time.time() + self.cfg.manual.limit_order_ttl_minutes * 60

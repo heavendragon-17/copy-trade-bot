@@ -82,6 +82,20 @@ def test_bot_open_dec_2026_format():
     assert (c.action, c.side, c.ticker, c.price, c.tier) == ("close", "long", "HOOD", 70.10, None)
 
 
+NET_DEC = "🟢 MỞ SHORT NET @ $373.59 · CAO\nVốn: 3.0% | 2 ví ($62k) | 🌊 ~1.8 ngày\n🤖 Tin gửi tự động"
+
+
+def test_bot_open_tier_after_the_price(cfg, clock):
+    """Seen live on 4 Dec: the tier ends the header line. It was read as no tier and sized at the default."""
+    s = stock_bot.parse(NET_DEC)
+    assert (s.action, s.side, s.ticker, s.price, s.size_pct, s.tier) == ("open", "short", "NET", 373.59, 3.0, "cao")
+    tier = lambda text: stock_bot.parse(text).tier
+    assert tier("🟠 MỞ SHORT ANT @ $114.92 · THĂM DÒ ⭐\nVốn: 0.6%") == "tham_do"
+    assert tier("🟣 MỞ LONG NVDA @ $164.0 · SIÊU\nVốn: 1%") == "sieu"
+    [o] = router(cfg).process(clock.bot(NET_DEC))
+    assert isinstance(o, OpenPosition) and (o.ticker, o.side, o.tier) == ("NET", "short", "cao")
+
+
 def test_bot_exit_dec_2026_format():
     """Exits seen live on 3 Dec: "·" instead of "|", and a "$" before the price."""
     a = stock_bot.parse("⚪ THOÁT · ĐÓNG LONG AAPL @ 348.38\n\n• Kết quả: Lỗ -0.84% (vào 351.34 lúc 03/12 00:30)\n"
