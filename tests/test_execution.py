@@ -7,8 +7,11 @@ import time
 
 import pytest
 
-from copybot.exchange.base import Book
+from copybot.exchange.base import Book, Fill
+from copybot.execution import Executor
+from copybot.symbols import SymbolBook
 
+from .conftest import REFDATA
 from .test_trader import Rig
 
 STRONG_SOXL = "🟢 MẠNH | MỞ LONG SOXL @ 100\nVào 2.5% vốn"
@@ -30,6 +33,56 @@ async def test_entry_never_sweeps_past_the_cap(cfg, clock):
     assert pos.qty == pytest.approx(4)  # 2 per round: the first try and one retry on a fresh book
     assert pos.entry_price == pytest.approx(100.025)
     assert "filled 4 of" in rig.reports[-1] and "slip +3.5 bp vs mid" in rig.reports[-1]
+
+
+class ScriptedEx:
+    """An exchange that plays back given books and IOC results, to test the executor on its own."""
+
+    def __init__(self, books, fills, late=None):
+        self.books, self.fills, self.late = list(books), list(fills), dict(late or {})
+        self.sent: list[tuple[float, float]] = []
+
+    async def orderbook(self, symbol):
+        return self.books.pop(0) if len(self.books) > 1 else self.books[0]
+
+    async def limit_ioc(self, symbol, side, qty, price, reduce_only):
+        self.sent.append((qty, price))
+        return self.fills.pop(0) if self.fills else Fill(0, 0, "IOC_CANCELLED")
+
+    async def order_fill(self, order_id):
+        return self.late.get(order_id, (0.0, 0.0))
+
+
+def _soxl():
+    return SymbolBook(REFDATA, {}).by_symbol["SOXL-USD"]
+
+
+async def test_cap_holds_across_retries(cfg):
+    """Seen live on NET: 0.266 at the best bid, then a 50 bp hole. Each retry re-measured the 10 bp cap
+    from the new, lower bid and sold the rest there."""
+    thin = Book(bids=[(100.0, 1), (99.5, 1000)], asks=[(100.02, 1000)])
+    after = Book(bids=[(99.5, 1000)], asks=[(99.52, 1000)])
+    ex = ScriptedEx([thin, after], [Fill(1, 100.0, "IOC_PARTIALLY_FILLED", "a")])
+    res = await Executor(ex, cfg.execution).take(_soxl(), "SELL", 10, False, finish_at_market=False)
+    assert res.qty == 1 and res.avg_price == 100.0
+    assert [px for _, px in ex.sent] == [99.9, 99.9, 99.9]  # 10 bp under the first bid, every time
+    assert [q for q, _ in ex.sent] == [10, 9, 9]
+
+
+async def test_retry_uses_a_better_price_when_the_book_moves_our_way(cfg):
+    ex = ScriptedEx([Book(bids=[(100.0, 1)], asks=[(100.02, 1)]), Book(bids=[(100.5, 1000)], asks=[(100.52, 1000)])],
+                    [Fill(1, 100.0, "IOC_PARTIALLY_FILLED", "a"), Fill(9, 100.5, "FILLED", "b")])
+    res = await Executor(ex, cfg.execution).take(_soxl(), "SELL", 10, False, finish_at_market=False)
+    assert res.qty == 10 and [px for _, px in ex.sent] == [99.9, 100.4]  # still no more than 10 bp under the bid it hits
+
+
+async def test_fill_reported_late_is_not_sent_again(cfg):
+    book = Book(bids=[(100.0, 1000)], asks=[(100.02, 1000)])
+    ex = ScriptedEx([book], [Fill(0, 0, "CANCELLED", "a"), Fill(3.621, 99.95, "FILLED", "b")], late={"a": (0.266, 100.0)})
+    res = await Executor(ex, cfg.execution).take(_soxl(), "SELL", 3.887, False, finish_at_market=False)
+    assert [q for q, _ in ex.sent] == [3.887, pytest.approx(3.621)]  # the retry is only for what is really left
+    assert res.qty == pytest.approx(3.887)
+    assert res.avg_price == pytest.approx((0.266 * 100.0 + 3.621 * 99.95) / 3.887)
 
 
 async def test_entry_skips_a_very_wide_spread(cfg, clock):

@@ -83,7 +83,7 @@ class RiskCfg:
 @dataclass
 class ExecutionCfg:
     # Entries and exits take liquidity with limit orders priced this far past the best bid/ask, so
-    # they never sweep into a thin book. Unfilled size is retried on a fresh book.
+    # they never sweep into a thin book. Unfilled size is retried on a fresh book, within the first limit.
     max_slippage_bps: float = 10.0
     max_spread_bps: float | None = 50.0  # entries skip a book whose bid/ask spread is wider than this
     retries: int = 2

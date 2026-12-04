@@ -78,7 +78,8 @@ A trade is then shrunk if needed, never grown:
 
 ### How orders are sent
 
-Entries and exits take liquidity right away, but never at any price. Just before sending, the bot reads the QFEX order book and sends a limit order that fills immediately at up to `max_slippage_bps` (10 bp = 0.10%) past the best bid/ask, and cancels whatever the book can't fill there. What's left is retried on a fresh book (`retries`, 1 s apart).
+Entries and exits take liquidity right away, but never at any price. Just before sending, the bot reads the QFEX order book and sends a limit order that fills immediately at up to `max_slippage_bps` (10 bp = 0.10%) past the best bid/ask, and cancels whatever the book can't fill there. What's left is retried on a fresh book (`retries`, 1 s apart), but never at a worse price than that first limit: the cap is for the whole order, not for each try, so a hole in a thin book is not chased.
+- Before a retry the bot counts what the earlier tries really filled, from QFEX's own trade list when the order came back short, so a fill reported late is not sent a second time.
 - An entry that only partly fills keeps what it got and says so in the report.
 - Exits that still have something left after the retries finish with a plain market order (`exit_market_fallback`), so a position is never left open.
 - Entries skip a book whose bid/ask spread is wider than `max_spread_bps` (50 bp).

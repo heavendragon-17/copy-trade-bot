@@ -12,6 +12,7 @@ class Fill:
     qty: float
     avg_price: float
     status: str
+    order_id: str = ""  # lets the executor ask again later (order_fill) for fills reported late
 
 
 @dataclass

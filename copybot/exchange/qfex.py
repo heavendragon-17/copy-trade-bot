@@ -88,6 +88,7 @@ class QfexExchange:
         self._send_lock = asyncio.Lock()
         self.filled: dict[str, float] = {}  # order_id -> filled qty
         self._fill_cost: dict[str, float] = {}
+        self._confirmed: dict[str, tuple[float, float]] = {}  # order_id -> (qty, cost) read from the trade list
         self._seen_trades: set[str] = set()
         self._coid_to_oid: dict[str, str] = {}
         self._status: dict[str, str] = {}  # order_id -> last status seen
@@ -279,7 +280,29 @@ class QfexExchange:
             avg = self._fill_cost[oid] / self.filled[oid]
         else:  # no fill messages seen: fall back to the price QFEX echoed, else the pre-trade price
             avg = float((resp or {}).get("price") or 0) or ref_price
-        return Fill(filled, avg, status)
+        if oid and filled < qty - 1e-9:
+            # Anything short of a full fill makes the caller send the rest again, so it has to be right.
+            # A partly filled IOC has come back from the websocket as "nothing filled" (NET, 4 Dec: 0.266
+            # of 3.887 was missed and sold a second time), so ask QFEX's trade list about this order.
+            log.info("%s IOC %s %s: websocket says %s of %s filled; final response %s", symbol, side, order_type, filled, qty, resp)
+            q, cost = await self._trades_of(oid)
+            if q > filled + 1e-9:
+                log.warning("%s IOC %s: the websocket reported %s filled but QFEX's trade list has %s; using the trade list",
+                            symbol, side, filled, q)
+                self._confirmed[oid] = (q, cost)
+                filled, avg = q, cost / q
+        return Fill(filled, avg, status, oid)
+
+    async def _trades_of(self, order_id: str) -> tuple[float, float]:
+        """(quantity, cost) QFEX has on record for one order; (0, 0) if it cannot be read."""
+        try:
+            d = await self._rest("GET", f"/user/trade?exchange_order_id={order_id}&limit=100")
+        except Exception:  # noqa: BLE001 - a check on top of the websocket, never a reason to fail the order
+            log.warning("Could not read the trades of order %s", order_id, exc_info=True)
+            return 0.0, 0.0
+        rows = [t for t in (d or {}).get("data") or [] if t.get("order_id") == order_id]
+        qty = sum(float(t.get("quantity") or 0) for t in rows)
+        return qty, sum(float(t.get("quantity") or 0) * float(t.get("price") or 0) for t in rows)
 
     async def place_limit(self, symbol: str, side: str, qty: float, price: float, reduce_only: bool) -> str | None:
         coid = str(uuid.uuid4())
@@ -299,8 +322,13 @@ class QfexExchange:
         return bool(resp and resp.get("status") == "CANCELLED")
 
     async def order_fill(self, order_id: str) -> tuple[float, float]:
-        q = self.filled.get(order_id, 0.0)
-        return q, (self._fill_cost[order_id] / q if q else 0.0)
+        # Two running totals of the same order: fill messages, and the trade list when it was consulted.
+        # The larger one is the fuller picture; taking it (not their sum) can never count a fill twice.
+        q, cost = self.filled.get(order_id, 0.0), self._fill_cost.get(order_id, 0.0)
+        cq, ccost = self._confirmed.get(order_id, (0.0, 0.0))
+        if cq > q:
+            q, cost = cq, ccost
+        return q, (cost / q if q else 0.0)
 
     async def orderbook(self, symbol: str):
         return await self.public.orderbook(symbol)

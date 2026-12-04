@@ -28,12 +28,50 @@ class FakeWS:
             loop.call_later(0.001 * (i + 1), self.ex._dispatch, resp)
 
 
-def make(responder) -> tuple[QfexExchange, FakeWS]:
+def make(responder, trades: list[dict] | None = None) -> tuple[QfexExchange, FakeWS]:
     ex = QfexExchange(QfexCfg(public_key="pk", secret_key="sk"), public=None)
     ws = FakeWS(ex, responder)
     ex._ws = ws
     ex._ready.set()
+    ex.rest_calls = []
+
+    async def rest(method, path, body=None):  # QFEX's trade list, asked about orders that were not fully filled
+        ex.rest_calls.append(path)
+        return {"data": trades or []}
+
+    ex._rest = rest
     return ex, ws
+
+
+async def test_partial_ioc_the_websocket_missed_is_read_from_the_trade_list():
+    """Seen live on NET: 0.266 of 3.887 filled, the websocket said nothing had, and the retry sold it again."""
+    def responder(msg):
+        p = msg["params"]
+        return [{"order_response": {"order_id": "o9", "client_order_id": p["client_order_id"], "status": "CANCELLED",
+                                    "quantity": p["quantity"], "quantity_remaining": p["quantity"]}}]
+
+    trades = [{"order_id": "o9", "quantity": 0.266, "price": 374.15}, {"order_id": "someone-else", "quantity": 5, "price": 1}]
+    ex, _ = make(responder, trades)
+    fill = await ex.limit_ioc("NET-USD", "SELL", 3.887, 373.78, reduce_only=False)
+    assert (fill.qty, fill.avg_price, fill.order_id) == (pytest.approx(0.266), pytest.approx(374.15), "o9")
+    assert "exchange_order_id=o9" in ex.rest_calls[0]
+    # The fill message turning up afterwards is the same fill, not a second one.
+    ex._dispatch({"fill_response": {"trade_id": "t9", "order_id": "o9", "price": 374.15, "quantity": 0.266}})
+    assert await ex.order_fill("o9") == (pytest.approx(0.266), pytest.approx(374.15))
+    await ex.http.aclose()
+
+
+async def test_full_fill_does_not_ask_the_trade_list():
+    def responder(msg):
+        p = msg["params"]
+        base = {"order_id": "o1", "client_order_id": p["client_order_id"]}
+        return [{"fill_response": {"trade_id": "t1", "order_id": "o1", "price": 100.0, "quantity": 1.0}},
+                {"order_response": {**base, "status": "FILLED", "quantity": 1.0, "quantity_remaining": 0}}]
+
+    ex, _ = make(responder)
+    fill = await ex.limit_ioc("AAPL-USD", "BUY", 1.0, 100.1, reduce_only=False)
+    assert fill.qty == pytest.approx(1.0) and not ex.rest_calls
+    await ex.http.aclose()
 
 
 def test_signature_matches_documented_scheme(monkeypatch):

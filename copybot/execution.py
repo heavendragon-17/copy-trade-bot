@@ -2,7 +2,8 @@
 
 Taker orders are limit orders that fill right away (IOC) at most max_slippage_bps past the
 best bid/ask read just before sending. They never sweep into a thin book; what the book
-cannot fill within the cap is retried on a fresh book after retry_seconds. Exits can then
+cannot fill within the cap is retried on a fresh book after retry_seconds, never at a worse
+price than the first cap, and only for what the earlier tries really left unfilled. Exits can then
 finish with a plain market order so a position is never left open.
 
 The patient close (the /close command without "now") rests a limit order at the best
@@ -100,8 +101,11 @@ class Executor:
                    finish_at_market: bool, book: Book | None = None, ref_price: float = 0.0) -> ExecResult:
         """Capped taker order, retried on a fresh book; optionally finished at market.
 
-        The cap is measured from the best bid/ask, so it bounds walking the book, not the spread:
-        entries (reduce_only False) skip a book wider than max_spread_bps instead.
+        The cap is measured from the best bid/ask of the first book, so it bounds walking the book,
+        not the spread: entries (reduce_only False) skip a book wider than max_spread_bps instead.
+        A retry may use a better price when the book moved our way, but never a worse one than the
+        first cap: in a thin book each retry would otherwise start from the hole the last one left
+        (NET, 4 Dec: 10 bp cap, filled 53 bp from mid). What the cap leaves unfilled stays unfilled.
         """
         res = ExecResult(side=side, wanted=qty)
         book = book or await self.book(info.symbol)
@@ -111,23 +115,43 @@ class Executor:
             if not reduce_only and self.cfg.max_spread_bps and spread > self.cfg.max_spread_bps:
                 res.status = f"spread {spread:.0f} bp is wider than max_spread_bps {self.cfg.max_spread_bps:g}"
                 return res
+        sent: dict[str, tuple[float, float]] = {}  # order id -> (qty, cost) counted for that attempt
+
+        async def late_fills() -> None:
+            """Count fills that were reported only after their attempt was booked, so they are not sent again."""
+            for oid, (q0, c0) in list(sent.items()):
+                try:
+                    q, px = await self.ex.order_fill(oid)
+                except Exception:  # noqa: BLE001 - keep what was counted
+                    continue
+                if q > q0 + info.half_lot:
+                    log.warning("%s: %g more filled on an earlier attempt than first reported", info.symbol, q - q0)
+                    res.qty, res.cost = res.qty + q - q0, res.cost + q * px - c0
+                    sent[oid] = (q, q * px)
+
         for attempt in range(1 + max(0, self.cfg.retries)):
-            left = info.floor_qty(qty - res.qty)
-            if left <= 0:
+            if info.floor_qty(qty - res.qty) <= 0:
                 break
             if attempt:
                 await asyncio.sleep(self.cfg.retry_seconds)
+                await late_fills()
                 book = await self.book(info.symbol)
-            if not book:
+            left = info.floor_qty(qty - res.qty)
+            if left <= 0 or not book:
                 break
             limit = self.cap_price(info, side, book)
+            if res.limit is not None:
+                limit = min(limit, res.limit) if side == "BUY" else max(limit, res.limit)
             res.limit = res.limit or limit
             f = await self.ex.limit_ioc(info.symbol, side, left, limit, reduce_only)
             res.status = f.status
             if f.qty > 0:
                 res.add(f.qty, f.avg_price)
+            if f.order_id:
+                sent[f.order_id] = (f.qty, f.qty * f.avg_price)
             if f.status.startswith(("ERROR", "REJECTED")):
                 break
+        await late_fills()
         left = info.floor_qty(qty - res.qty)
         if left > 0 and (finish_at_market or res.bid is None):
             if res.bid is None:

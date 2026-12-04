@@ -67,7 +67,7 @@ execution:
   max_slippage_bps: 10       # limit price this far past the best bid/ask (10 bp = 0.10%)
   max_spread_bps: 50         # entries skip a book whose bid/ask spread is wider than this
   retries: 2                 # what the book couldn't fill within the limit is retried on a fresh book...
-  retry_seconds: 1           # ...this long later
+  retry_seconds: 1           # ...this long later, never at a worse price than the first limit
   exit_market_fallback: true # exits finish with a plain market order rather than stay open
   fills_log: data/fills.csv  # book at send time, fill price, slippage vs mid and vs the signal
   patient_close_seconds: 45  # /close without "now": rest at the best price this long, then at market
