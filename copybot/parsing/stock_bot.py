@@ -32,6 +32,12 @@ A day later the tier moved to the end of the header line and the size line chang
     🟢 MỞ SHORT NET @ $373.59 · CAO
     Vốn: 3.0% | 2 ví ($62k) | 🌊 ~1.8 ngày
 
+By 14 December a consensus line follows, rating something else with a tier word:
+
+    🔴 MỞ SHORT MSTR @ $62.43 · CAO
+    Vốn: 2.0% | 1 ví ($375k, 1 🐋) | 🏔️ giữ ~9 ngày
+    🔥 ĐỒNG THUẬN CỰC MẠNH
+
 The "↗ HIP-3 · Tăng short XYZ100 ..." whale alerts are not signals and do not
 match: the action and side are not in capitals and no "@ price" follows the ticker.
 """
@@ -59,10 +65,15 @@ _SIZE_CHANGE = re.compile(rf"(?P<a>{NUM})\s*%\s*→\s*(?P<b>{NUM})\s*%")
 # label, so it is looked for in two ways:
 #  - on the header line and the "Độ tin cậy:" line, in any case. "TB" also means "average" there
 #    and below ("Vào TB: $114.92", "(TB 65.10)"), so it does not count when a price follows it.
-#  - anywhere else in the message, but only in capitals and never TB / TRUNG BÌNH: in a sentence
-#    "cao", "mạnh", "yếu" are ordinary words, and a wrong CAO would quadruple a position.
+#  - if neither line names one, anywhere else in the message, but only in capitals and never
+#    TB / TRUNG BÌNH: in a sentence "cao", "mạnh", "yếu" are ordinary words, and a wrong CAO would
+#    quadruple a position.
+# The tier written on those two lines wins over capitals elsewhere: the other lines rate other
+# things with the same words ("🔥 ĐỒNG THUẬN CỰC MẠNH" under a "· CAO" header).
 _TIER = re.compile(r"\b(tham do|manh|cao|yeu|(?:trung binh|tb)(?!\s*:?\s*\$?\d))\b")
 _TIER_CAPS = re.compile(r"\b(THAM DO|MANH|CAO|YEU)\b")
+# "ĐỒNG THUẬN CỰC MẠNH" / "Đồng thuận: yếu": how strongly the wallets agree, never the tier.
+_CONSENSUS = re.compile(r"dong thuan[^·|\n]*", re.I)
 _TIER_SLUG = {"tham do": "tham_do", "trung binh": "tb"}
 _ACTIONS = {"MỞ": "open", "ĐÓNG": "close", "TĂNG": "increase", "GIẢM": "decrease"}
 
@@ -91,14 +102,18 @@ def _fold(text: str) -> str:
 def _tier(before: str, after: str) -> str | None:
     """The strength tier named in a message, given the text before the action and after the price.
 
-    One known tier -> its slug. Two different ones -> "cao+yeu", which is in no size table, so the
-    trade gets the default size and the report shows what was read. None known -> the first word(s)
-    of the label where a tier is normally written, so a new label shows in reports too.
+    The header line and the "Độ tin cậy:" line are read first; capitals elsewhere only count when
+    those name no tier. One known tier -> its slug. Two different ones in the same reading ->
+    "cao+yeu", which is in no size table, so the trade gets the default size and the report shows
+    what was read. None known -> the first word(s) of the label where a tier is normally written,
+    so a new label shows in reports too.
     """
+    before, after = _CONSENSUS.sub("", _fold(before)), _CONSENSUS.sub("", _fold(after))
     line = _TIER_LINE.search(normalize(after))
     places = [normalize(before.rpartition("\n")[2]), normalize(after.partition("\n")[0]), line["tier"] if line else ""]
     found = [k[1] for place in places for k in _TIER.finditer(place)]
-    found += [k[1].lower() for k in _TIER_CAPS.finditer(_fold(before + "\n" + after))]
+    if not found:
+        found = [k[1].lower() for k in _TIER_CAPS.finditer(before + "\n" + after)]
     if found:
         return "+".join(dict.fromkeys(_TIER_SLUG.get(t, t) for t in found))
     words = (re.search(r"[a-z]+(?: [a-z]+)?", part) for place in places for part in place.split("·"))

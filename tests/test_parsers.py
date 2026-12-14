@@ -114,9 +114,30 @@ def test_bot_tier_found_anywhere_in_capitals():
 
 
 def test_bot_two_different_tiers_is_no_tier(cfg, clock):
-    s = stock_bot.parse("🟢 MỞ LONG NVDA @ $164.0 · CAO\nVốn: 3.0%\n• Nâng hạng từ YẾU")
-    assert s.tier == "cao+yeu" and s.tier not in cfg.stock_bot.tier_size_pct
-    assert stock_bot.parse("🟢 MỞ LONG NVDA @ $164.0 · CAO\nĐộ tin cậy: CAO\n• Xếp hạng CAO").tier == "cao"
+    tier = lambda text: stock_bot.parse(text).tier
+    head = "🟢 MỞ LONG NVDA @ $164.0"
+    # The header and the "Độ tin cậy:" line disagree.
+    assert tier(head + " · CAO\nĐộ tin cậy: YẾU · Kiểu: 🌊 Swing") == "cao+yeu"
+    assert "cao+yeu" not in cfg.stock_bot.tier_size_pct
+    # Neither names a tier, and the rest of the message has two.
+    assert tier(head + "\nVốn: 3.0%\n⭐ Tín hiệu: MẠNH\n• Nâng hạng từ YẾU") == "manh+yeu"
+    assert tier(head + " · CAO\nĐộ tin cậy: CAO\n• Xếp hạng CAO") == "cao"
+
+
+def test_bot_tier_on_the_header_wins_over_capitals_elsewhere():
+    """Reported on 14 Dec: "· CAO" in the header, then a consensus line that says MẠNH."""
+    s = stock_bot.parse("🔴 MỞ SHORT MSTR @ $62.43 · CAO\nVốn: 2.0% | 1 ví ($375k, 1 🐋) | 🏔️ giữ ~9 ngày\n"
+                        "🔥 ĐỒNG THUẬN CỰC MẠNH\n🤖 Tin gửi tự động")
+    assert (s.action, s.side, s.ticker, s.price, s.tier, s.size_pct) == ("open", "short", "MSTR", 62.43, "cao", 2.0)
+    tier = lambda text: stock_bot.parse(text).tier
+    head = "🟢 MỞ LONG NVDA @ $164.0"
+    assert tier(head + " · YẾU\nVốn: 0.5%\n🔥 ĐỒNG THUẬN CỰC MẠNH") == "yeu"
+    assert tier(head + " · CAO\nVốn: 3.0%\n• Nâng hạng từ YẾU") == "cao"
+    assert tier(head + "\nĐộ tin cậy: TB · Kiểu: 🌊 Swing\n📈 XU HƯỚNG MẠNH") == "tb"
+    # The consensus rating is never the tier, wherever it is written.
+    assert tier(head + " · CAO · ĐỒNG THUẬN YẾU\nVốn: 3.0%") == "cao"
+    assert tier(head + "\nVốn: 3.0%\n⭐ Tín hiệu: CAO\n🔥 ĐỒNG THUẬN CỰC MẠNH") == "cao"
+    assert tier(head + "\nVốn: 3.0%\n🔥 ĐỒNG THUẬN CỰC MẠNH") is None
 
 
 def test_bot_exit_dec_2026_format():
